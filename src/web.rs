@@ -1,4 +1,4 @@
-use crate::health::{run_active_check, HealthState};
+use crate::health::{diagnose_telegram_chat_id, run_active_check, HealthState};
 use crate::math::{format_usd, normalize_decimal_string};
 use crate::monitor::MAX_MANUAL_BACKFILL_BLOCKS;
 use crate::telegram::formatter::{
@@ -500,6 +500,7 @@ async fn api_check(State(st): State<HealthState>) -> impl IntoResponse {
         &st.rpc_state,
         &st.monitor_state,
         &st.tg,
+        &st.cfg.telegram_chat_id,
         st.started_at,
     )
     .await;
@@ -712,11 +713,23 @@ async fn api_control_remove_token(
     Ok(Json(json!({ "ok": true, "address": key })))
 }
 
+#[derive(Deserialize, Default)]
+struct SendTestBody {
+    chat_id: Option<String>,
+}
+
 async fn api_control_send_test(
     State(st): State<HealthState>,
     headers: HeaderMap,
+    body: Option<Json<SendTestBody>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    let target_chat_id = body
+        .and_then(|Json(b)| b.chat_id)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| st.cfg.telegram_chat_id.clone());
+
     let started = std::time::Instant::now();
     let latest_block = st
         .http_pool
@@ -727,9 +740,10 @@ async fn api_control_send_test(
     let tokens = st.monitor_state.active_tokens();
     let preview = format_test_preview_alert(tokens.first(), latest_block, rpc_ms);
 
-    match st.tg.send_html(&st.cfg.telegram_chat_id, &preview).await {
+    match st.tg.send_html(&target_chat_id, &preview).await {
         TelegramSendOutcome::Sent(msg_id) => Ok(Json(json!({
             "ok": true,
+            "target_chat_id": target_chat_id,
             "message_id": msg_id
         }))),
         TelegramSendOutcome::RateLimited {
@@ -743,12 +757,21 @@ async fn api_control_send_test(
         )),
         TelegramSendOutcome::PermanentError(err)
         | TelegramSendOutcome::RetryableError(err)
-        | TelegramSendOutcome::AmbiguousTransportError(err) => Err((
-            StatusCode::BAD_GATEWAY,
-            Json(json!({
-                "error": format!("发送到 Telegram 失败: {err}")
-            })),
-        )),
+        | TelegramSendOutcome::AmbiguousTransportError(err) => {
+            let hint = diagnose_telegram_chat_id(&target_chat_id, Some(&err), None);
+            let msg = match &hint {
+                Some(h) => format!("发送到 Telegram ({target_chat_id}) 失败: {err}。{h}"),
+                None => format!("发送到 Telegram ({target_chat_id}) 失败: {err}"),
+            };
+            Err((
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": msg,
+                    "target_chat_id": target_chat_id,
+                    "diagnosis_hint": hint
+                })),
+            ))
+        }
     }
 }
 
@@ -789,6 +812,7 @@ struct DeadLetterView {
     attempt_count: i32,
     ambiguous_count: i32,
     last_error: Option<String>,
+    diagnosis_hint: Option<String>,
     updated_at_beijing: String,
 }
 
@@ -804,15 +828,20 @@ async fn api_queue_failed(
 
     let views = rows
         .into_iter()
-        .map(|r| DeadLetterView {
-            id: r.id,
-            dedupe_key: r.dedupe_key,
-            chat_id: r.chat_id,
-            message_preview: strip_html_preview(&r.message_html, 90),
-            attempt_count: r.attempt_count,
-            ambiguous_count: r.ambiguous_count,
-            last_error: r.last_error,
-            updated_at_beijing: format_beijing_time(r.updated_at),
+        .map(|r| {
+            let diagnosis_hint =
+                diagnose_telegram_chat_id(&r.chat_id, r.last_error.as_deref(), None);
+            DeadLetterView {
+                id: r.id,
+                dedupe_key: r.dedupe_key,
+                chat_id: r.chat_id,
+                message_preview: strip_html_preview(&r.message_html, 90),
+                attempt_count: r.attempt_count,
+                ambiguous_count: r.ambiguous_count,
+                last_error: r.last_error,
+                diagnosis_hint,
+                updated_at_beijing: format_beijing_time(r.updated_at),
+            }
         })
         .collect();
     Ok(Json(views))

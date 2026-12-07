@@ -7,7 +7,7 @@
   <meta name="description" content="BNB Smart Chain (BSC) ERC-20 代币转账实时监控与 Telegram 机器人控制台：实时交易流、多代币管理、阈值控制、地址簿、资金汇总、节点健康与全链路状态检测。" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
@@ -72,6 +72,7 @@
           <div class="rail-status-meta mono">
             <span>已运行：<span id="uptime-text">-</span></span>
             <span>数据库：<span id="rail-db-text">-</span></span>
+            <span id="rail-bot-wrap" style="display:none;">机器人：<a id="rail-bot-link" href="#" target="_blank" rel="noopener noreferrer">-</a></span>
           </div>
         </div>
         <button id="btn-auth" class="btn btn-primary btn-sm rail-auth-btn" type="button">解锁控制权限</button>
@@ -96,7 +97,7 @@
             <svg class="icon" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
             <span>刷新</span>
           </button>
-          <button id="btn-quick-check" class="btn btn-sm" type="button">全链路检测</button>
+          <button id="btn-quick-check" class="btn btn-sm btn-primary-soft" type="button">全链路检测</button>
         </div>
       </header>
 
@@ -111,7 +112,7 @@
         <article class="kpi-card">
           <div class="kpi-head">
             <span>BSC 最新区块</span>
-            <span id="kpi-lag" class="mono">落后 - 块</span>
+            <span id="kpi-lag" class="kpi-tag mono">落后 - 块</span>
           </div>
           <div id="kpi-latest-block" class="kpi-value mono">-</div>
           <div class="kpi-foot">
@@ -123,7 +124,7 @@
         <article class="kpi-card">
           <div class="kpi-head">
             <span>今日捕获转账</span>
-            <span id="kpi-whales" class="mono">大额 -</span>
+            <span id="kpi-whales" class="kpi-tag mono">大额 -</span>
           </div>
           <div id="kpi-today-events" class="kpi-value mono">-</div>
           <div class="kpi-foot">
@@ -135,7 +136,7 @@
         <article class="kpi-card">
           <div class="kpi-head">
             <span>通知开关与阈值</span>
-            <span id="kpi-token-count" class="mono">- 个代币</span>
+            <span id="kpi-token-count" class="kpi-tag mono">- 个代币</span>
           </div>
           <div id="kpi-notify-state" class="kpi-value">-</div>
           <div class="kpi-foot">
@@ -147,15 +148,18 @@
         <article class="kpi-card">
           <div class="kpi-head">
             <span>Telegram 投递队列</span>
-            <span id="kpi-reorgs" class="mono">重组 -</span>
+            <span id="kpi-reorgs" class="kpi-tag mono">重组 -</span>
           </div>
           <div id="kpi-queue-sent" class="kpi-value mono">-</div>
           <div class="kpi-foot">
             <span>待发 <span id="kpi-queue-pending" class="mono">-</span></span>
-            <span>死信 <span id="kpi-queue-dead" class="mono">-</span></span>
+            <button id="kpi-dead-wrap" class="kpi-dead-btn mono" type="button" data-action="goto-health" title="点击前往健康与节点页排查死信">死信 <span id="kpi-queue-dead">-</span></button>
           </div>
         </article>
       </section>
+
+      <!-- Active Monitored Tokens Quick-Access Ribbon (clickable contract addresses & external sites) -->
+      <section id="token-ribbon" class="token-ribbon" aria-label="监控代币直达" style="display:none;"></section>
 
       <!-- Global Read-Only / Unlock Banner (shown on all writable tabs: addresses, control, health) -->
       <div id="auth-notice" class="auth-banner" style="display:none;">
@@ -456,12 +460,17 @@
 
               <div class="divider"></div>
 
-              <div class="control-switch-box">
-                <div>
-                  <div class="switch-title">Telegram 推送链路实测</div>
-                  <div id="test-chat-desc" class="switch-desc">向目标通知群/私聊发送一条带测试标识的模拟提醒</div>
+              <div class="control-test-box">
+                <div class="control-switch-box" style="padding:0;border:none;background:transparent;">
+                  <div>
+                    <div class="switch-title">Telegram 推送链路实测</div>
+                    <div id="test-chat-desc" class="switch-desc">向目标通知群/私聊发送一条带测试标识的模拟提醒</div>
+                  </div>
+                  <button id="btn-send-test" class="btn btn-primary-soft" type="button">发送测试</button>
                 </div>
-                <button id="btn-send-test" class="btn" type="button">发送测试</button>
+                <div class="inline-row" style="margin-top:10px;">
+                  <input id="input-test-chat-id" class="input mono" type="text" placeholder="可选：临时测试其他 Chat ID（留空用默认，纯数字无负号=私聊，-100开头=群组）" />
+                </div>
               </div>
             </div>
           </div>
@@ -471,7 +480,7 @@
             <div class="panel-header">
               <div>
                 <h2 class="panel-title">监控代币管理</h2>
-                <div class="panel-sub">增删后自动热更新 WebSocket 订阅，与 TG <code class="mono">/add</code> <code class="mono">/remove</code> 完全同步</div>
+                <div class="panel-sub">点击合约地址可直接打开 BscScan，下方直达 DexScreener / GMGN / Ave.ai / PancakeSwap</div>
               </div>
               <button id="btn-backfill-all" class="btn btn-sm" type="button">回溯历史区块</button>
             </div>
@@ -522,7 +531,7 @@
             <div class="panel-header">
               <div>
                 <h2 class="panel-title">失败队列（死信排查）</h2>
-                <div class="panel-sub">展示失败目标 Chat ID 与原因；私聊 ID 无负号，群组通常以 -100 开头</div>
+                <div class="panel-sub">自动分析 Chat ID 格式与权限问题，支持一键重发或清空</div>
               </div>
               <div class="inline-row">
                 <button id="btn-retry-dead" class="btn btn-sm" type="button">一键全部重发</button>
@@ -530,6 +539,20 @@
               </div>
             </div>
             <div class="panel-body">
+              <div class="chatid-guide-box">
+                <div class="chatid-guide-head">
+                  <strong>Telegram Chat ID 填写规则（除公开频道 <code class="mono">@频道名</code> 外，全部为纯数字）</strong>
+                  <div class="inline-row" style="gap:6px;">
+                    <button class="copy-chip" type="button" data-copy="/chatid" data-label="查询指令">复制 /chatid</button>
+                    <a id="btn-open-tg-bot" class="btn btn-sm btn-ghost" style="height:24px;padding:0 8px;font-size:11.5px;display:none;" href="#" target="_blank" rel="noopener noreferrer">打开机器人</a>
+                  </div>
+                </div>
+                <ul class="chatid-guide-list">
+                  <li><strong>个人私聊</strong>：纯正整数（<strong>不带负号</strong>，例如 <code class="mono">6087199675</code>），须先给机器人点 Start</li>
+                  <li><strong>超级群 / 私有频道</strong>：<code class="mono">-100</code> 开头的纯数字（例如 <code class="mono">-1001234567890</code>），须先拉入机器人并赋权</li>
+                  <li><strong>零出错获取</strong>：在目标私聊或群内直接发送 <code class="mono">/chatid</code>，原样复制回复的数字到 Railway 的 <code class="mono">TELEGRAM_CHAT_ID</code></li>
+                </ul>
+              </div>
               <div id="dead-letter-list" class="dead-list">
                 <div class="empty-state" style="padding:20px;">暂无发送失败的消息</div>
               </div>

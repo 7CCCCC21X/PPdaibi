@@ -1335,10 +1335,27 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .unwrap();
     assert_eq!(web_test.status(), 200);
 
-    // 6. Verify dead-letter viewer, 1-click retry, AND clear dead letters
-    db.enqueue_notification("dead_key_1", "-100999", "<b>测试死信</b> 100 PREDICT", 0)
+    let web_test_custom: Value = client
+        .post(format!("{base}/api/control/test"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "chat_id": "6087199675" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
         .await
         .unwrap();
+    assert_eq!(web_test_custom["target_chat_id"], "6087199675");
+
+    // 6. Verify dead-letter viewer, smart diagnosis_hint, 1-click retry, AND clear dead letters
+    db.enqueue_notification(
+        "dead_key_1",
+        "-6087199675",
+        "<b>测试死信</b> 100 PREDICT",
+        0,
+    )
+    .await
+    .unwrap();
     let claimed = db
         .claim_next_notification(Utc::now().timestamp() + 10, 30)
         .await
@@ -1357,8 +1374,12 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .await
         .unwrap();
     assert_eq!(dead_list.as_array().unwrap().len(), 1);
-    assert_eq!(dead_list[0]["chat_id"], "-100999");
+    assert_eq!(dead_list[0]["chat_id"], "-6087199675");
     assert_eq!(dead_list[0]["message_preview"], "测试死信 100 PREDICT");
+    assert!(dead_list[0]["diagnosis_hint"]
+        .as_str()
+        .unwrap()
+        .contains("6087199675"));
     assert!(dead_list[0]["last_error"]
         .as_str()
         .unwrap()

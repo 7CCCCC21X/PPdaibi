@@ -457,7 +457,7 @@ pub fn format_tokens_info(
             .unwrap_or_else(|| "暂不可用".to_string());
         let effective_min = t.min_transfer_amount.as_deref().unwrap_or(global_min);
         out.push_str(&format!(
-            "\n• <b>{}</b> ({})\n  合约：<code>{}</code>\n  Decimals：{}\n  参考价格：{}\n  最低提醒阈值：{}\n  已捕获笔数：{}\n  <a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a>",
+            "\n• <b>{}</b> ({})\n  合约：<code>{}</code>\n  Decimals：{}\n  参考价格：{}\n  最低提醒阈值：{}\n  已捕获笔数：{}\n  <a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a> · <a href=\"https://gmgn.ai/bsc/token/{}\">GMGN</a> · <a href=\"https://ave.ai/token/{}-bsc\">Ave.ai</a>",
             escape_html(&t.symbol),
             escape_html(&t.name),
             escape_html(&t.checksum_address),
@@ -465,6 +465,8 @@ pub fn format_tokens_info(
             escape_html(&price_str),
             escape_html(effective_min),
             insert_commas(&event_count.to_string()),
+            escape_html(&t.checksum_address),
+            escape_html(&t.checksum_address),
             escape_html(&t.checksum_address),
             escape_html(&t.checksum_address),
         ));
@@ -484,11 +486,14 @@ pub fn format_token_list(tokens: &[MonitoredToken]) -> String {
             "⚪️ 已停用"
         };
         out.push_str(&format!(
-            "\n{}. {icon} <b>{}</b> ({}, decimals={})\n   <code>{}</code>",
+            "\n{}. {icon} <b>{}</b> ({}, decimals={})\n   <code>{}</code>\n   <a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a> · <a href=\"https://gmgn.ai/bsc/token/{}\">GMGN</a>",
             i + 1,
             escape_html(&t.symbol),
             escape_html(&t.name),
             t.decimals,
+            escape_html(&t.checksum_address),
+            escape_html(&t.checksum_address),
+            escape_html(&t.checksum_address),
             escape_html(&t.checksum_address),
         ));
     }

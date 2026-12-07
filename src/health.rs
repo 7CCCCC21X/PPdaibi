@@ -79,11 +79,13 @@ pub struct ActiveCheckReport {
     pub block_lag: u64,
     pub telegram_ok: bool,
     pub telegram_bot_username: Option<String>,
+    pub telegram_chat_id: String,
     pub telegram_latency_ms: u64,
     pub telegram_webhook_url: Option<String>,
     pub telegram_error: Option<String>,
     pub token_check_ok: bool,
     pub token_summary: String,
+    pub token_address: Option<String>,
     pub monitored_tokens: usize,
     pub paused: bool,
     pub min_transfer_amount: String,
@@ -94,6 +96,92 @@ pub struct ActiveCheckReport {
     pub issues: Vec<String>,
 }
 
+/// Analyze a Telegram `chat_id` and optional delivery error to provide concrete,
+/// human-friendly Chinese troubleshooting steps (e.g. accidental leading `-` on
+/// a personal User ID like `-6087199675`, missing `-100` supergroup prefix, or
+/// bot not started / not added to group).
+pub fn diagnose_telegram_chat_id(
+    chat_id: &str,
+    error: Option<&str>,
+    bot_username: Option<&str>,
+) -> Option<String> {
+    let trimmed = chat_id.trim();
+    let bot_ref = bot_username
+        .map(|u| format!("@{}", u.trim_start_matches('@')))
+        .unwrap_or_else(|| "你的机器人".to_string());
+    let err_low = error.unwrap_or("").to_ascii_lowercase();
+    let has_delivery_err = !err_low.is_empty();
+
+    // Public channel username format (@channel_name)
+    if let Some(handle) = trimmed.strip_prefix('@') {
+        if handle.is_empty()
+            || !handle
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Some(format!(
+                "Chat ID「{trimmed}」格式无效：除公开频道可填 @频道用户名 外，其余私聊/群组 ID 全部为数字。请发 /chatid 获取准确 ID。"
+            ));
+        }
+        if has_delivery_err {
+            return Some(format!(
+                "频道 {trimmed} 推送失败：请先将 {bot_ref} 设为该频道管理员并开启「发布消息」权限。"
+            ));
+        }
+        return None;
+    }
+
+    // Check if strictly integer (optional leading '-')
+    let (is_neg, digits) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed),
+    };
+    let all_digits = !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit());
+
+    if !all_digits {
+        return Some(format!(
+            "Chat ID「{trimmed}」包含非数字字符：Telegram 个人私聊为纯正整数（无负号），群组/频道为带负号的数字（通常 -100 开头），仅公开频道可填 @频道名。请在目标聊天向 {bot_ref} 发送 /chatid 获取准确 ID。"
+        ));
+    }
+
+    // Suspicious pattern: negative number NOT starting with -100 (most common mistake:
+    // adding a minus sign to a personal User ID like -6087199675, or omitting 100 from a supergroup ID!)
+    if is_neg && !trimmed.starts_with("-100") && (has_delivery_err || digits.len() >= 9) {
+        return Some(format!(
+            "疑似 Chat ID 格式有误（当前：{trimmed}）：① 若发给个人私聊，应去掉负号改成纯数字 {digits}，并先打开 {bot_ref} 点 Start；② 若发给超级群/频道，通常需改为 -100 开头（如 -100{digits}）并先把 {bot_ref} 拉入群/设为管理员。最稳妥：在目标聊天发送 /chatid 原样复制数字。"
+        ));
+    }
+
+    if !has_delivery_err {
+        return None;
+    }
+
+    if err_low.contains("chat not found") || err_low.contains("user is deactivated") {
+        if !is_neg {
+            return Some(format!(
+                "个人私聊 Chat ID ({trimmed}) 找不到会话：请先在 Telegram 打开 {bot_ref} 点击「Start / 开始」，再点重试或发送测试。"
+            ));
+        }
+        return Some(format!(
+            "群组/频道 Chat ID ({trimmed}) 找不到会话：请先把 {bot_ref} 拉入该群（或设为频道管理员），并在群内发送 /chatid 核对 ID 是否与 Railway 的 TELEGRAM_CHAT_ID 完全一致。"
+        ));
+    }
+
+    if err_low.contains("blocked") || err_low.contains("kicked") || err_low.contains("forbidden") {
+        return Some(format!(
+            "{bot_ref} 无权向 {trimmed} 发消息（被拉黑、移出群或缺少发言/发帖权限），请在 Telegram 恢复权限后点击「一键全部重发」。"
+        ));
+    }
+
+    if err_low.contains("not enough rights") || err_low.contains("can't send") {
+        return Some(format!(
+            "{bot_ref} 在 {trimmed} 缺少发言权限，请在群/频道权限设置中允许机器人发送消息。"
+        ));
+    }
+
+    None
+}
+
 /// Actively probe every subsystem (DB, BSC HTTP RPC, WebSocket telemetry, Telegram Bot API &
 /// Webhook status, ERC-20 live contract read, and queue health) without sending any test alert.
 pub async fn run_active_check(
@@ -102,6 +190,7 @@ pub async fn run_active_check(
     rpc_state: &RpcRuntimeState,
     monitor_state: &MonitorState,
     tg: &TelegramClient,
+    telegram_chat_id: &str,
     started_at: Instant,
 ) -> ActiveCheckReport {
     let total_started = Instant::now();
@@ -227,6 +316,7 @@ pub async fn run_active_check(
     }
 
     // 5. Token live read check
+    let token_address = active_tokens.first().map(|t| t.checksum_address.clone());
     let (token_check_ok, token_summary) = match token_res {
         Some(Ok(meta)) => (
             true,
@@ -252,17 +342,43 @@ pub async fn run_active_check(
         issues.push("通知当前处于暂停状态，发送 /resume 可恢复推送".to_string());
     }
 
-    // 6. Queue counts
+    // 6. Queue counts & smart Telegram Chat ID diagnosis
     let queue = if db_ok {
         db.get_queue_counts().await.unwrap_or_default()
     } else {
         Default::default()
     };
     if queue.dead_letter > 0 {
-        issues.push(format!(
-            "死信队列存在 {} 条永久发送失败消息，请核对 TELEGRAM_CHAT_ID 是否正确、私聊是否先点过 Start 或群组是否已赋予发言权限",
-            queue.dead_letter
-        ));
+        let latest_dead = if db_ok {
+            db.get_dead_letter_notifications(1)
+                .await
+                .ok()
+                .and_then(|mut v| v.pop())
+        } else {
+            None
+        };
+        let target_cid = latest_dead
+            .as_ref()
+            .map(|d| d.chat_id.as_str())
+            .unwrap_or(telegram_chat_id);
+        let target_err = latest_dead.as_ref().and_then(|d| d.last_error.as_deref());
+        if let Some(hint) =
+            diagnose_telegram_chat_id(target_cid, target_err, telegram_bot_username.as_deref())
+        {
+            issues.push(format!(
+                "死信队列存在 {} 条发送失败消息 — {hint}",
+                queue.dead_letter
+            ));
+        } else {
+            issues.push(format!(
+                "死信队列存在 {} 条永久发送失败消息，请核对 TELEGRAM_CHAT_ID 是否正确、私聊是否先点过 Start 或群组是否已赋予发言权限",
+                queue.dead_letter
+            ));
+        }
+    } else if let Some(hint) =
+        diagnose_telegram_chat_id(telegram_chat_id, None, telegram_bot_username.as_deref())
+    {
+        issues.push(hint);
     }
     if queue.pending >= 20 {
         issues.push(format!("待发送队列当前积压 {} 条消息", queue.pending));
@@ -300,11 +416,13 @@ pub async fn run_active_check(
         block_lag: snap.block_lag,
         telegram_ok,
         telegram_bot_username,
+        telegram_chat_id: telegram_chat_id.to_string(),
         telegram_latency_ms: tg_latency_ms,
         telegram_webhook_url,
         telegram_error,
         token_check_ok,
         token_summary,
+        token_address,
         monitored_tokens: active_tokens.len(),
         paused,
         min_transfer_amount: monitor_state.min_transfer_amount(),
@@ -386,6 +504,7 @@ async fn check_handler(State(st): State<HealthState>) -> (StatusCode, Json<Activ
         &st.rpc_state,
         &st.monitor_state,
         &st.tg,
+        &st.cfg.telegram_chat_id,
         st.started_at,
     )
     .await;
@@ -426,5 +545,51 @@ pub async fn run_health_server(
 
     if let Err(e) = server.await {
         error!(error = %e, "Healthcheck HTTP server exited with error");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_diagnose_telegram_chat_id_cases() {
+        // Negative 10-digit ID without -100 prefix (e.g. accidental '-' before personal User ID)
+        let hint = diagnose_telegram_chat_id(
+            "-6087199675",
+            Some("HTTP 400: Bad Request: chat not found"),
+            Some("ppdaibi_bot"),
+        )
+        .unwrap();
+        assert!(hint.contains("6087199675"));
+        assert!(hint.contains("-1006087199675"));
+        assert!(hint.contains("@ppdaibi_bot"));
+
+        // Positive private chat ID with chat not found -> remind user to click Start
+        let priv_hint = diagnose_telegram_chat_id(
+            "6087199675",
+            Some("HTTP 400: Bad Request: chat not found"),
+            Some("ppdaibi_bot"),
+        )
+        .unwrap();
+        assert!(priv_hint.contains("Start"));
+        assert!(diagnose_telegram_chat_id("6087199675", None, None).is_none());
+
+        // Supergroup -100 ID with no error -> no warning; with error -> add bot reminder
+        assert!(diagnose_telegram_chat_id("-1001234567890", None, None).is_none());
+        let grp_hint = diagnose_telegram_chat_id(
+            "-1001234567890",
+            Some("HTTP 400: Bad Request: chat not found"),
+            Some("ppdaibi_bot"),
+        )
+        .unwrap();
+        assert!(grp_hint.contains("/chatid"));
+
+        // Invalid non-numeric ID (not starting with @)
+        let bad_hint = diagnose_telegram_chat_id("my_group_abc", None, None).unwrap();
+        assert!(bad_hint.contains("非数字"));
+
+        // Valid public channel handle
+        assert!(diagnose_telegram_chat_id("@bsc_alerts_channel", None, None).is_none());
     }
 }

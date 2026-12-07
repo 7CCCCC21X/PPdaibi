@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::db::Database;
 use crate::enrich::EnrichmentService;
-use crate::health::run_active_check;
+use crate::health::{diagnose_telegram_chat_id, run_active_check};
 use crate::math::{format_usd, insert_commas, normalize_decimal_string};
 use crate::monitor::{EventProcessor, MonitorState, MAX_MANUAL_BACKFILL_BLOCKS};
 use crate::rpc::http::HttpRpcPool;
@@ -372,6 +372,7 @@ impl CommandHandler {
             &self.rpc_state,
             &self.monitor_state,
             &self.tg,
+            &self.cfg.telegram_chat_id,
             self.started_at,
         )
         .await;
@@ -396,7 +397,7 @@ impl CommandHandler {
              当前会话 Chat ID：<code>{}</code>\n\
              配置推送目标 TELEGRAM_CHAT_ID：<code>{}</code>{whale_line}\n\n\
              {match_note}\n\n\
-             <i>提示：个人私聊 ID 为正数（无负号）；超级群/频道 ID 通常以 <code>-100</code> 开头，且需先将机器人拉入群/设为频道管理员。</i>",
+             <i>填写规则：除公开频道可填 <code>@频道用户名</code> 外，其余全部为纯数字——个人私聊为正整数（<b>无负号</b>），超级群/私有频道为 <code>-100</code> 开头的负数（需先将机器人拉入群或设为频道管理员）。</i>",
             escape_html(current_chat_id),
             escape_html(&self.cfg.telegram_chat_id),
         )
@@ -529,11 +530,11 @@ impl CommandHandler {
             TelegramSendOutcome::PermanentError(err)
             | TelegramSendOutcome::RetryableError(err)
             | TelegramSendOutcome::AmbiguousTransportError(err) => {
-                let extra_hint = if err.to_ascii_lowercase().contains("chat not found") {
-                    "\n   💡 排查提示：个人私聊 ID 为正数（无负号）；群组/频道请先拉入机器人并确认带 <code>-100</code> 前缀。在目标聊天发送 <code>/chatid</code> 可直接获取准确 ID。"
-                } else {
-                    ""
-                };
+                let extra_hint =
+                    match diagnose_telegram_chat_id(&self.cfg.telegram_chat_id, Some(&err), None) {
+                        Some(hint) => format!("\n   💡 {}", escape_html(&hint)),
+                        None => String::new(),
+                    };
                 format!(
                     "❌ 推送失败 (目标 Chat: <code>{}</code>)：{}{extra_hint}",
                     escape_html(&self.cfg.telegram_chat_id),
@@ -760,11 +761,15 @@ impl CommandHandler {
              代币名称：{}\n\
              Symbol：<b>{}</b>\n\
              Decimals：{}\n\
-             合约地址：<code>{}</code>\n\n\
+             合约地址：<code>{}</code>\n\
+             直达：<a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a> · <a href=\"https://gmgn.ai/bsc/token/{}\">GMGN</a>\n\n\
              WebSocket 实时订阅已自动热更新生效。",
             escape_html(&token.name),
             escape_html(&token.symbol),
             token.decimals,
+            escape_html(&token.checksum_address),
+            escape_html(&token.checksum_address),
+            escape_html(&token.checksum_address),
             escape_html(&token.checksum_address),
         )
     }
