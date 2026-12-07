@@ -219,6 +219,7 @@ async fn main() -> Result<()> {
             http_pool: Arc::clone(&http_pool),
             rpc_state: Arc::clone(&rpc_state),
             monitor_state: Arc::clone(&monitor_state),
+            tg: Arc::clone(&tg_client),
             started_at,
         };
         let port = cfg.port;

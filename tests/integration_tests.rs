@@ -765,6 +765,32 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .mount(&tg_server)
         .await;
 
+    Mock::given(method("POST"))
+        .and(path("/bottest_token/deleteWebhook"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "ok": true, "result": true })),
+        )
+        .mount(&tg_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/bottest_token/getMe"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "id": 123456, "username": "bsc_monitor_bot", "first_name": "BSC Monitor" }
+        })))
+        .mount(&tg_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/bottest_token/getWebhookInfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": { "url": "", "pending_update_count": 0 }
+        })))
+        .mount(&tg_server)
+        .await;
+
     // Mock HTTP RPC answering chainId, blockNumber, and ERC-20 metadata
     let rpc_server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -814,12 +840,14 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     );
     let http_pool = HttpRpcPool::new(cfg.bsc_http_rpc_urls.clone()).unwrap();
     let rpc_state = Arc::new(RpcRuntimeState::new(false));
+    rpc_state.set_last_processed_block(0x837f200);
     let (monitor_state, tokens_rx) = MonitorState::new(vec![tok], false, "0".to_string());
     let price_service = PriceService::new(dex_server.uri(), 60, HashSet::new());
     let enrichment = EnrichmentService::new(Arc::clone(&http_pool), price_service, 400);
     let tg = TelegramClient::new(tg_server.uri(), "test_token".to_string()).unwrap();
 
-    // Verify native Telegram command menu & Menu button registration succeed
+    // Verify native Telegram webhook clear, command menu & Menu button registration succeed
+    tg.delete_webhook().await.unwrap();
     tg.set_my_commands().await.unwrap();
 
     let (_stx, srx) = watch::channel(false);
@@ -827,7 +855,7 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     let cmd = CommandHandler::new(
         Arc::clone(&cfg),
         db.clone(),
-        tg,
+        Arc::clone(&tg),
         Arc::clone(&http_pool),
         enrichment,
         Arc::clone(&monitor_state),
@@ -933,16 +961,37 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .await;
     assert_eq!(tokens_rx.borrow().len(), 1);
 
-    for c in ["/start", "/status", "/stats", "/recent", "/token", "/help"] {
+    for c in [
+        "/start", "/check", "/status", "/stats", "/recent", "/token", "/help",
+    ] {
         cmd.handle_message(mk_msg(42, c)).await;
     }
 
-    // Verify HTTP /health and /ready endpoints
+    // Verify /check via inline button returns full diagnostic report without sending a test preview
+    let count_before_check = replies.lock().unwrap().len();
+    cmd.handle_callback_query(TgCallbackQuery {
+        id: "cb_check".to_string(),
+        from: TgUser {
+            id: 42,
+            username: Some("admin".to_string()),
+        },
+        message: Some(mk_msg(42, "/menu")),
+        data: Some("cmd:check".to_string()),
+    })
+    .await;
+    assert_eq!(replies.lock().unwrap().len(), count_before_check + 1);
+    let check_txt = last_text(&replies);
+    assert!(check_txt.contains("全链路状态检测"));
+    assert!(check_txt.contains("@bsc_monitor_bot"));
+    assert!(check_txt.contains("Webhook: 无冲突"));
+
+    // Verify HTTP /health, /ready, and /check endpoints
     let health_app = build_health_router(HealthState {
         db,
         http_pool,
         rpc_state,
         monitor_state,
+        tg,
         started_at: Instant::now(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -960,6 +1009,15 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
 
     let ready = reqwest::get(format!("http://{addr}/ready")).await.unwrap();
     assert_eq!(ready.status(), 200);
+
+    let check_resp = reqwest::get(format!("http://{addr}/check")).await.unwrap();
+    assert_eq!(check_resp.status(), 200);
+    let check_json: Value = check_resp.json().await.unwrap();
+    assert_eq!(check_json["overall_status"], "healthy");
+    assert_eq!(check_json["db_ok"], true);
+    assert_eq!(check_json["rpc_ok"], true);
+    assert_eq!(check_json["telegram_ok"], true);
+    assert_eq!(check_json["telegram_bot_username"], "bsc_monitor_bot");
     srv.abort();
 }
 

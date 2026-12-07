@@ -1,3 +1,4 @@
+use crate::health::ActiveCheckReport;
 use crate::math::{format_token_amount, format_usd, insert_commas};
 use crate::rpc::http::HttpNodeStatus;
 use crate::rpc::RpcTelemetrySnapshot;
@@ -476,7 +477,8 @@ pub fn format_token_list(tokens: &[MonitoredToken]) -> String {
 pub fn format_help_message() -> String {
     "🤖 <b>BSC 代币转账监控机器人指令帮助</b>\n\n\
      /menu — 打开快捷操作菜单面板\n\
-     /test — 全面自检（数据库/RPC/WS/合约读取）并发送模拟测试通知\n\
+     /check — 实时检测全链路健康状态（数据库/RPC/WS/TG API/Webhook，不发测试通知）\n\
+     /test — 全链路自检并向目标群发送一条模拟测试通知\n\
      /start — 启动并查看机器人摘要\n\
      /status — 查看运行状态、RPC 节点、区块同步与队列\n\
      /pause — 暂停转账提醒（链上继续同步）\n\
@@ -505,26 +507,159 @@ pub fn build_menu_keyboard(paused: bool) -> serde_json::Value {
     serde_json::json!({
         "inline_keyboard": [
             [
+                { "text": "🩺 检测状态", "callback_data": "cmd:check" },
+                { "text": "🧪 发送测试提醒", "callback_data": "cmd:test" }
+            ],
+            [
                 { "text": "📊 运行状态", "callback_data": "cmd:status" },
-                { "text": "🧪 系统自检测试", "callback_data": "cmd:test" }
+                { "text": "📈 监控统计", "callback_data": "cmd:stats" }
             ],
             [
-                { "text": "📈 监控统计", "callback_data": "cmd:stats" },
-                { "text": "📜 最近 10 笔", "callback_data": "cmd:recent" }
+                { "text": "📜 最近 10 笔", "callback_data": "cmd:recent" },
+                { "text": "🪙 代币信息", "callback_data": "cmd:token" }
             ],
             [
-                { "text": "🪙 代币信息", "callback_data": "cmd:token" },
-                { "text": "📋 代币列表", "callback_data": "cmd:list" }
+                { "text": "📋 代币列表", "callback_data": "cmd:list" },
+                toggle_btn
             ],
             [
-                toggle_btn,
-                { "text": "🔓 恢复全金额 (/min 0)", "callback_data": "cmd:min0" }
-            ],
-            [
+                { "text": "🔓 恢复全金额 (/min 0)", "callback_data": "cmd:min0" },
                 { "text": "❓ 全部指令帮助", "callback_data": "cmd:help" }
             ]
         ]
     })
+}
+
+/// Format active health check report for `/check` (no test alert sent to notification channel).
+pub fn format_active_check_report(r: &ActiveCheckReport) -> String {
+    let overall_badge = match r.overall_status {
+        "healthy" => "🟢 <b>一切正常</b>",
+        "warning" => "🟡 <b>运行中（存在告警项）</b>",
+        _ => "🔴 <b>存在异常（请按下方建议排查）</b>",
+    };
+
+    let db_line = if r.db_ok {
+        format!("🟢 正常 ({}, {} ms)", r.db_backend, r.db_latency_ms)
+    } else {
+        format!(
+            "🔴 异常：{}",
+            escape_html(r.db_error.as_deref().unwrap_or("unknown"))
+        )
+    };
+
+    let rpc_line = if r.rpc_ok {
+        format!(
+            "🟢 正常 (Chain ID: {}, 区块 {}, {} ms, 节点 {}/{})",
+            r.rpc_chain_id.unwrap_or(56),
+            insert_commas(&r.rpc_latest_block.to_string()),
+            r.rpc_latency_ms,
+            r.rpc_healthy_nodes,
+            r.rpc_total_nodes
+        )
+    } else {
+        format!(
+            "🔴 异常：{}",
+            escape_html(r.rpc_error.as_deref().unwrap_or("unknown"))
+        )
+    };
+
+    let ws_line = if !r.ws_enabled {
+        "ℹ️ 未配置 WS（HTTP 轮询模式）".to_string()
+    } else if r.ws_connected {
+        let age = r
+            .ws_last_message_age_secs
+            .map(|s| format!("，{s}s 前收到链上推送"))
+            .unwrap_or_default();
+        format!(
+            "🟢 已连接 ({}){age}",
+            escape_html(r.ws_active_url.as_deref().unwrap_or("unknown"))
+        )
+    } else {
+        format!(
+            "🟡 已断开（持续 {}s，HTTP 补查兜底中）",
+            r.ws_disconnected_secs
+        )
+    };
+
+    let tg_line = if r.telegram_ok {
+        let bot_name = r
+            .telegram_bot_username
+            .as_deref()
+            .map(|u| format!("@{u}"))
+            .unwrap_or_else(|| "Bot".to_string());
+        let wh_note = match &r.telegram_webhook_url {
+            Some(url) => format!("，🔴 残留 Webhook: {}", escape_html(url)),
+            None => "，Webhook: 无冲突".to_string(),
+        };
+        format!(
+            "🟢 正常 ({}, {} ms{wh_note})",
+            escape_html(&bot_name),
+            r.telegram_latency_ms
+        )
+    } else {
+        format!(
+            "🔴 异常：{}",
+            escape_html(r.telegram_error.as_deref().unwrap_or("unknown"))
+        )
+    };
+
+    let token_line = if r.token_check_ok {
+        format!(
+            "🟢 {}（共启用 {} 个，阈值 {}，通知{}）",
+            escape_html(&r.token_summary),
+            r.monitored_tokens,
+            escape_html(&r.min_transfer_amount),
+            if r.paused {
+                "⏸ 已暂停"
+            } else {
+                "已开启"
+            }
+        )
+    } else {
+        format!("🟡 {}", escape_html(&r.token_summary))
+    };
+
+    let sync_icon = if r.block_lag >= 120 { "🟡" } else { "🟢" };
+    let queue_icon = if r.queue_dead_letter > 0 || r.queue_pending >= 20 {
+        "🟡"
+    } else {
+        "🟢"
+    };
+
+    let issues_block = if r.issues.is_empty() {
+        String::new()
+    } else {
+        let items: String = r
+            .issues
+            .iter()
+            .map(|i| format!("• {}", escape_html(i)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\n\n<b>排查建议：</b>\n{items}")
+    };
+
+    format!(
+        "🩺 <b>BSC 监控全链路状态检测</b>\n\
+         综合结论：{overall_badge}\n\n\
+         数据库：{db_line}\n\
+         HTTP RPC：{rpc_line}\n\
+         WebSocket：{ws_line}\n\
+         区块同步：{sync_icon} 已处理 {} / 落后 {} 块\n\
+         Telegram API：{tg_line}\n\
+         监控合约：{token_line}\n\
+         通知队列：{queue_icon} 待发 {} / 发送中 {} / 已发 {} / 死信 {}\n\
+         运行时长：{} · 检测耗时：{} ms\n\
+         检测时间：{} (UTC+8){issues_block}",
+        insert_commas(&r.last_processed_block.to_string()),
+        r.block_lag,
+        r.queue_pending,
+        r.queue_sending,
+        insert_commas(&r.queue_sent.to_string()),
+        r.queue_dead_letter,
+        format_duration_zh(r.uptime_secs),
+        r.total_check_ms,
+        format_beijing_time(Utc::now().timestamp()),
+    )
 }
 
 /// Format a clearly labeled simulated transfer notification sent by `/test` to verify formatting

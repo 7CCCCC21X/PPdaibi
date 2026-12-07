@@ -1,14 +1,15 @@
 use crate::config::Config;
 use crate::db::Database;
 use crate::enrich::EnrichmentService;
+use crate::health::run_active_check;
 use crate::math::{insert_commas, normalize_decimal_string};
 use crate::monitor::MonitorState;
 use crate::rpc::http::HttpRpcPool;
 use crate::rpc::RpcRuntimeState;
 use crate::telegram::formatter::{
-    beijing_today_start_utc, build_menu_keyboard, escape_html, format_beijing_time,
-    format_help_message, format_recent_transfers, format_stats_message, format_status_message,
-    format_test_preview_alert, format_token_list, format_tokens_info,
+    beijing_today_start_utc, build_menu_keyboard, escape_html, format_active_check_report,
+    format_beijing_time, format_help_message, format_recent_transfers, format_stats_message,
+    format_status_message, format_test_preview_alert, format_token_list, format_tokens_info,
 };
 use crate::telegram::{TelegramClient, TelegramSendOutcome, TgCallbackQuery, TgMessage};
 use crate::types::{address_key, parse_address};
@@ -66,6 +67,10 @@ impl CommandHandler {
     }
 
     pub async fn run(mut self) {
+        // Ensure no stale webhook blocks long-polling getUpdates
+        if let Err(e) = self.tg.delete_webhook().await {
+            warn!(error = %e, "Failed clearing stale Telegram webhook on startup (continuing)");
+        }
         if let Err(e) = self.tg.set_my_commands().await {
             warn!(error = %e, "Failed registering bot command menu with Telegram (continuing)");
         }
@@ -183,6 +188,10 @@ impl CommandHandler {
                     .send_html_with_markup(&chat_id_str, &reply, Some(kb))
                     .await;
             }
+            "/check" => {
+                let reply = self.cmd_check().await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
             "/test" => {
                 let reply = self.cmd_test().await;
                 let _ = self.tg.send_html(&chat_id_str, &reply).await;
@@ -271,6 +280,7 @@ impl CommandHandler {
         );
 
         let reply = match data {
+            "cmd:check" => self.cmd_check().await,
             "cmd:status" => self.cmd_status().await,
             "cmd:test" => self.cmd_test().await,
             "cmd:stats" => self.cmd_stats().await,
@@ -290,6 +300,19 @@ impl CommandHandler {
             None
         };
         let _ = self.tg.send_html_with_markup(&chat_id, &reply, kb).await;
+    }
+
+    async fn cmd_check(&self) -> String {
+        let report = run_active_check(
+            &self.db,
+            &self.http_pool,
+            &self.rpc_state,
+            &self.monitor_state,
+            &self.tg,
+            self.started_at,
+        )
+        .await;
+        format_active_check_report(&report)
     }
 
     async fn cmd_start(&self) -> String {

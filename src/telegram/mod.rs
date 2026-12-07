@@ -78,6 +78,19 @@ pub struct TgChat {
     pub id: i64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgBotInfo {
+    pub id: i64,
+    pub username: Option<String>,
+    pub first_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgWebhookInfo {
+    pub url: String,
+    pub pending_update_count: Option<i64>,
+}
+
 pub struct TelegramClient {
     http: Client,
     api_base: String,
@@ -241,6 +254,67 @@ impl TelegramClient {
         Ok(())
     }
 
+    pub async fn get_me(&self) -> Result<TgBotInfo> {
+        let url = self.endpoint("getMe");
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(SEND_TIMEOUT)
+            .send()
+            .await
+            .context("Telegram getMe request failed")?;
+        let status = resp.status();
+        let body: TgResponse<TgBotInfo> = resp
+            .json()
+            .await
+            .with_context(|| format!("invalid getMe JSON (HTTP {status})"))?;
+        if !body.ok {
+            let desc = body.description.unwrap_or_else(|| format!("HTTP {status}"));
+            anyhow::bail!("Telegram getMe failed: {desc}");
+        }
+        body.result
+            .ok_or_else(|| anyhow::anyhow!("Telegram getMe returned empty result"))
+    }
+
+    pub async fn get_webhook_info(&self) -> Result<TgWebhookInfo> {
+        let url = self.endpoint("getWebhookInfo");
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(SEND_TIMEOUT)
+            .send()
+            .await
+            .context("Telegram getWebhookInfo request failed")?;
+        let status = resp.status();
+        let body: TgResponse<TgWebhookInfo> = resp
+            .json()
+            .await
+            .with_context(|| format!("invalid getWebhookInfo JSON (HTTP {status})"))?;
+        if !body.ok {
+            let desc = body.description.unwrap_or_else(|| format!("HTTP {status}"));
+            anyhow::bail!("Telegram getWebhookInfo failed: {desc}");
+        }
+        body.result
+            .ok_or_else(|| anyhow::anyhow!("Telegram getWebhookInfo returned empty result"))
+    }
+
+    /// Clear any stale webhook without dropping queued updates so long-polling getUpdates works cleanly.
+    pub async fn delete_webhook(&self) -> Result<()> {
+        let url = self.endpoint("deleteWebhook");
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(SEND_TIMEOUT)
+            .json(&json!({ "drop_pending_updates": false }))
+            .send()
+            .await
+            .context("Telegram deleteWebhook request failed")?;
+        if !resp.status().is_success() {
+            anyhow::bail!("deleteWebhook HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
     pub async fn get_updates(&self, offset: i64, poll_timeout_secs: u64) -> Result<Vec<TgUpdate>> {
         let url = self.endpoint("getUpdates");
         let payload = json!({
@@ -276,7 +350,8 @@ impl TelegramClient {
         let url = self.endpoint("setMyCommands");
         let command_list = json!([
             { "command": "menu", "description": "打开快捷操作菜单面板" },
-            { "command": "test", "description": "自检链上/数据库并发送测试提醒" },
+            { "command": "check", "description": "实时检测全链路健康状态（不发测试消息）" },
+            { "command": "test", "description": "全链路自检并向目标群发送测试提醒" },
             { "command": "status", "description": "查看运行状态与节点同步" },
             { "command": "stats", "description": "查看监控统计" },
             { "command": "recent", "description": "查看最近10笔转账" },
