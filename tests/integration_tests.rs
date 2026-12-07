@@ -13,7 +13,7 @@ use bsc_token_monitor::rpc::ws::WsSubscriber;
 use bsc_token_monitor::rpc::RpcRuntimeState;
 use bsc_token_monitor::telegram::commands::CommandHandler;
 use bsc_token_monitor::telegram::dispatcher::NotificationDispatcher;
-use bsc_token_monitor::telegram::{TelegramClient, TgChat, TgMessage, TgUser};
+use bsc_token_monitor::telegram::{TelegramClient, TgCallbackQuery, TgChat, TgMessage, TgUser};
 use bsc_token_monitor::types::{
     address_checksum, address_key, EventSource, MonitoredToken, ParsedTransferLog,
     RecentBlockRecord, TRANSFER_EVENT_TOPIC,
@@ -727,23 +727,45 @@ async fn test_adaptive_get_logs_chunk_splitting_on_bsc_32005() {
 #[tokio::test]
 async fn test_admin_whitelist_commands_and_health_endpoint() {
     let tg_server = MockServer::start().await;
-    let replies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let replies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let replies_clone = Arc::clone(&replies);
 
     Mock::given(method("POST"))
         .and(path("/bottest_token/sendMessage"))
         .respond_with(move |req: &Request| {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
-            if let Some(txt) = body.get("text").and_then(|v| v.as_str()) {
-                replies_clone.lock().unwrap().push(txt.to_string());
-            }
+            replies_clone.lock().unwrap().push(body);
             ResponseTemplate::new(200)
                 .set_body_json(json!({ "ok": true, "result": { "message_id": 1 } }))
         })
         .mount(&tg_server)
         .await;
 
-    // Mock HTTP RPC answering ERC-20 metadata for TOKEN2_ADDR (/add)
+    Mock::given(method("POST"))
+        .and(path("/bottest_token/setMyCommands"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "ok": true, "result": true })),
+        )
+        .mount(&tg_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/bottest_token/setChatMenuButton"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "ok": true, "result": true })),
+        )
+        .mount(&tg_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/bottest_token/answerCallbackQuery"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "ok": true, "result": true })),
+        )
+        .mount(&tg_server)
+        .await;
+
+    // Mock HTTP RPC answering chainId, blockNumber, and ERC-20 metadata
     let rpc_server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(|req: &Request| {
@@ -752,6 +774,8 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
                 let id = item["id"].clone();
                 let m = item["method"].as_str().unwrap_or("");
                 let result = match m {
+                    "eth_chainId" => json!("0x38"),
+                    "eth_blockNumber" => json!("0x837f200"),
                     "eth_getCode" => json!("0x6080604052"),
                     "eth_call" => {
                         let data = item["params"][0]["data"].as_str().unwrap_or("");
@@ -794,6 +818,10 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     let price_service = PriceService::new(dex_server.uri(), 60, HashSet::new());
     let enrichment = EnrichmentService::new(Arc::clone(&http_pool), price_service, 400);
     let tg = TelegramClient::new(tg_server.uri(), "test_token".to_string()).unwrap();
+
+    // Verify native Telegram command menu & Menu button registration succeed
+    tg.set_my_commands().await.unwrap();
+
     let (_stx, srx) = watch::channel(false);
 
     let cmd = CommandHandler::new(
@@ -818,13 +846,70 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         text: Some(text.to_string()),
     };
 
+    let last_text = |r: &Arc<Mutex<Vec<Value>>>| -> String {
+        r.lock()
+            .unwrap()
+            .last()
+            .and_then(|v| v.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
     // Unauthorized user MUST be rejected and cannot mutate state
     cmd.handle_message(mk_msg(999_999, "/pause")).await;
     assert!(!monitor_state.is_paused());
-    assert!(replies.lock().unwrap().last().unwrap().contains("无权限"));
+    assert!(last_text(&replies).contains("无权限"));
 
-    // Authorized admin executes full command lifecycle
-    cmd.handle_message(mk_msg(42, "/pause")).await;
+    // Unauthorized inline menu callback MUST be rejected
+    cmd.handle_callback_query(TgCallbackQuery {
+        id: "cb_unauth".to_string(),
+        from: TgUser {
+            id: 999_999,
+            username: None,
+        },
+        message: Some(mk_msg(42, "/menu")),
+        data: Some("cmd:pause".to_string()),
+    })
+    .await;
+    assert!(!monitor_state.is_paused());
+
+    // Authorized /menu returns inline keyboard markup
+    cmd.handle_message(mk_msg(42, "/menu")).await;
+    {
+        let guard = replies.lock().unwrap();
+        let last = guard.last().unwrap();
+        assert!(last
+            .get("reply_markup")
+            .and_then(|m| m.get("inline_keyboard"))
+            .is_some());
+    }
+
+    // Authorized /test verifies DB + RPC + ERC-20 + sends simulated alert to TELEGRAM_CHAT_ID
+    cmd.handle_message(mk_msg(42, "/test")).await;
+    {
+        let guard = replies.lock().unwrap();
+        assert!(guard.len() >= 2);
+        let preview_msg = &guard[guard.len() - 2];
+        assert_eq!(preview_msg["chat_id"], "-100999");
+        assert!(preview_msg["text"].as_str().unwrap().contains("测试通知"));
+        let report_msg = guard.last().unwrap()["text"].as_str().unwrap();
+        assert!(report_msg.contains("系统自检报告"));
+        assert!(report_msg.contains("Chain ID: 56"));
+        assert!(report_msg.contains("推送成功"));
+    }
+
+    // Authorized inline menu button callback executes /pause
+    cmd.handle_callback_query(TgCallbackQuery {
+        id: "cb_pause".to_string(),
+        from: TgUser {
+            id: 42,
+            username: Some("admin".to_string()),
+        },
+        message: Some(mk_msg(42, "/menu")),
+        data: Some("cmd:pause".to_string()),
+    })
+    .await;
     assert!(monitor_state.is_paused());
     assert!(db.is_paused().await.unwrap());
 
@@ -842,7 +927,7 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     assert_eq!(tokens_rx.borrow().len(), 2);
 
     cmd.handle_message(mk_msg(42, "/list")).await;
-    assert!(replies.lock().unwrap().last().unwrap().contains("USDT"));
+    assert!(last_text(&replies).contains("USDT"));
 
     cmd.handle_message(mk_msg(42, &format!("/remove {TOKEN2_ADDR:#x}")))
         .await;

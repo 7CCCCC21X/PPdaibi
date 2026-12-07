@@ -1,16 +1,18 @@
 use crate::config::Config;
 use crate::db::Database;
 use crate::enrich::EnrichmentService;
-use crate::math::normalize_decimal_string;
+use crate::math::{insert_commas, normalize_decimal_string};
 use crate::monitor::MonitorState;
 use crate::rpc::http::HttpRpcPool;
 use crate::rpc::RpcRuntimeState;
 use crate::telegram::formatter::{
-    beijing_today_start_utc, escape_html, format_help_message, format_recent_transfers,
-    format_stats_message, format_status_message, format_token_list, format_tokens_info,
+    beijing_today_start_utc, build_menu_keyboard, escape_html, format_beijing_time,
+    format_help_message, format_recent_transfers, format_stats_message, format_status_message,
+    format_test_preview_alert, format_token_list, format_tokens_info,
 };
-use crate::telegram::{TelegramClient, TgMessage};
+use crate::telegram::{TelegramClient, TelegramSendOutcome, TgCallbackQuery, TgMessage};
 use crate::types::{address_key, parse_address};
+use chrono::Utc;
 use moka::future::Cache;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -115,6 +117,9 @@ impl CommandHandler {
                 if let Some(msg) = upd.message {
                     self.handle_message(msg).await;
                 }
+                if let Some(cb) = upd.callback_query {
+                    self.handle_callback_query(cb).await;
+                }
             }
         }
     }
@@ -169,23 +174,122 @@ impl CommandHandler {
 
         debug!(user_id = user.id, cmd = %cmd, ?args, "Executing authorized admin command");
 
-        let reply = match cmd.as_str() {
-            "/start" => self.cmd_start().await,
-            "/status" => self.cmd_status().await,
-            "/pause" => self.cmd_pause().await,
-            "/resume" => self.cmd_resume().await,
-            "/stats" => self.cmd_stats().await,
-            "/recent" => self.cmd_recent().await,
-            "/token" => self.cmd_token().await,
-            "/min" => self.cmd_min(&args).await,
-            "/add" => self.cmd_add(&args, user.id).await,
-            "/remove" => self.cmd_remove(&args).await,
-            "/list" => self.cmd_list().await,
-            "/help" => format_help_message(),
-            _ => "❓ 未知指令，请发送 /help 查看全部可用命令。".to_string(),
+        match cmd.as_str() {
+            "/start" | "/menu" => {
+                let reply = self.cmd_start().await;
+                let kb = build_menu_keyboard(self.monitor_state.is_paused());
+                let _ = self
+                    .tg
+                    .send_html_with_markup(&chat_id_str, &reply, Some(kb))
+                    .await;
+            }
+            "/test" => {
+                let reply = self.cmd_test().await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/status" => {
+                let reply = self.cmd_status().await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/pause" => {
+                let reply = self.cmd_pause().await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/resume" => {
+                let reply = self.cmd_resume().await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/stats" => {
+                let reply = self.cmd_stats().await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/recent" => {
+                let reply = self.cmd_recent().await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/token" => {
+                let reply = self.cmd_token().await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/min" => {
+                let reply = self.cmd_min(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/add" => {
+                let reply = self.cmd_add(&args, user.id).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/remove" => {
+                let reply = self.cmd_remove(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/list" => {
+                let reply = self.cmd_list().await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/help" => {
+                let reply = format_help_message();
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            _ => {
+                let _ = self
+                    .tg
+                    .send_html(
+                        &chat_id_str,
+                        "❓ 未知指令，请发送 /menu 打开菜单或 /help 查看全部可用命令。",
+                    )
+                    .await;
+            }
+        }
+    }
+
+    /// Process inline menu button callback queries with strict admin whitelist enforcement.
+    pub async fn handle_callback_query(&self, cb: TgCallbackQuery) {
+        if !self.cfg.telegram_admin_ids.contains(&cb.from.id) {
+            warn!(
+                user_id = cb.from.id,
+                username = ?cb.from.username,
+                data = ?cb.data,
+                "Blocked unauthorized Telegram callback query"
+            );
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("⛔ 无权限执行管理操作"), true)
+                .await;
+            return;
+        }
+
+        let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+
+        let Some(chat_id) = cb.message.as_ref().map(|m| m.chat.id.to_string()) else {
+            return;
+        };
+        let data = cb.data.as_deref().unwrap_or("");
+        debug!(
+            user_id = cb.from.id,
+            data, "Executing authorized inline menu action"
+        );
+
+        let reply = match data {
+            "cmd:status" => self.cmd_status().await,
+            "cmd:test" => self.cmd_test().await,
+            "cmd:stats" => self.cmd_stats().await,
+            "cmd:recent" => self.cmd_recent().await,
+            "cmd:token" => self.cmd_token().await,
+            "cmd:list" => self.cmd_list().await,
+            "cmd:pause" => self.cmd_pause().await,
+            "cmd:resume" => self.cmd_resume().await,
+            "cmd:min0" => self.cmd_min(&["0"]).await,
+            "cmd:help" => format_help_message(),
+            _ => return,
         };
 
-        let _ = self.tg.send_html(&chat_id_str, &reply).await;
+        let kb = if matches!(data, "cmd:pause" | "cmd:resume") {
+            Some(build_menu_keyboard(self.monitor_state.is_paused()))
+        } else {
+            None
+        };
+        let _ = self.tg.send_html_with_markup(&chat_id, &reply, kb).await;
     }
 
     async fn cmd_start(&self) -> String {
@@ -200,7 +304,7 @@ impl CommandHandler {
              最低提醒数量：{}\n\
              最新区块：{}\n\
              已处理区块：{}\n\n\
-             发送 /status 查看详细运行状态，发送 /help 查看所有指令。",
+             点击下方快捷菜单按钮，或使用输入框左侧 <b>☰ 菜单</b> 快捷调用指令。",
             if paused {
                 "⏸ 通知已暂停"
             } else {
@@ -208,8 +312,136 @@ impl CommandHandler {
             },
             tokens.len(),
             escape_html(&min_amount),
-            snap.latest_chain_block,
-            snap.last_processed_block,
+            insert_commas(&snap.latest_chain_block.to_string()),
+            insert_commas(&snap.last_processed_block.to_string()),
+        )
+    }
+
+    /// Run live end-to-end diagnostics (DB, BSC HTTP RPC, WebSocket, ERC-20 metadata read)
+    /// and send a clearly labeled simulated transfer preview to `TELEGRAM_CHAT_ID`.
+    async fn cmd_test(&self) -> String {
+        let started = Instant::now();
+
+        // 1. Database ping
+        let db_line = match self.db.ping().await {
+            Ok(()) => format!("✅ 正常 ({})", self.db.backend_name()),
+            Err(e) => format!("❌ 异常：{}", escape_html(&e.to_string())),
+        };
+
+        // 2. BSC HTTP RPC chain_id & latest block
+        let rpc_started = Instant::now();
+        let (rpc_line, latest_block, rpc_ms) = match self.http_pool.verify_bsc_chain_id().await {
+            Ok(cid) => match self.http_pool.get_block_number().await {
+                Ok(bn) => {
+                    let ms = rpc_started.elapsed().as_millis() as u64;
+                    self.rpc_state.update_latest_chain_block(bn);
+                    (
+                        format!(
+                            "✅ 正常 (Chain ID: {cid}, 区块 {}, 延迟 {ms} ms, 可用节点 {}/{})",
+                            insert_commas(&bn.to_string()),
+                            self.http_pool.healthy_count(),
+                            self.http_pool.total_count()
+                        ),
+                        bn,
+                        ms,
+                    )
+                }
+                Err(e) => (
+                    format!("❌ 读取最新区块失败：{}", escape_html(&e.to_string())),
+                    self.rpc_state.latest_chain_block(),
+                    rpc_started.elapsed().as_millis() as u64,
+                ),
+            },
+            Err(e) => (
+                format!("❌ 节点校验失败：{}", escape_html(&e.to_string())),
+                self.rpc_state.latest_chain_block(),
+                rpc_started.elapsed().as_millis() as u64,
+            ),
+        };
+
+        // 3. WebSocket live status
+        let snap = self.rpc_state.snapshot();
+        let ws_line = if !snap.ws_enabled {
+            "ℹ️ 未配置 WS（HTTP 轮询兜底模式）".to_string()
+        } else if snap.ws_connected {
+            format!(
+                "✅ 已连接 ({})",
+                escape_html(snap.active_ws_url.as_deref().unwrap_or("unknown"))
+            )
+        } else {
+            format!(
+                "⚠️ 当前未连接（已断开 {}s，正在自动重连并由 HTTP 补查兜底）",
+                snap.ws_disconnected_secs
+            )
+        };
+
+        // 4. Target ERC-20 live contract read check
+        let active_tokens = self.monitor_state.active_tokens();
+        let first_token = active_tokens.first();
+        let token_line = match first_token.and_then(|t| t.parsed_address().ok()) {
+            Some(addr) => match self.http_pool.fetch_token_metadata(addr, None).await {
+                Ok(meta) => format!(
+                    "✅ 正常 ({} / {}, decimals={})",
+                    escape_html(&meta.symbol),
+                    escape_html(&meta.name),
+                    meta.decimals
+                ),
+                Err(e) => format!("❌ 链上读取失败：{}", escape_html(&e.to_string())),
+            },
+            None => "⚠️ 当前无启用的监控代币，请使用 /add 添加".to_string(),
+        };
+
+        // 5. Send a clearly marked simulated transfer alert preview to TELEGRAM_CHAT_ID
+        let preview_html = format_test_preview_alert(first_token, latest_block, rpc_ms);
+        let push_line = match self
+            .tg
+            .send_html(&self.cfg.telegram_chat_id, &preview_html)
+            .await
+        {
+            TelegramSendOutcome::Sent(msg_id) => format!(
+                "✅ 推送成功 (目标 Chat: <code>{}</code>, msg_id={})",
+                escape_html(&self.cfg.telegram_chat_id),
+                msg_id
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            ),
+            TelegramSendOutcome::RateLimited {
+                retry_after_secs,
+                description,
+            } => format!(
+                "⚠️ 触发限流 (Retry-After {retry_after_secs}s): {}",
+                escape_html(&description)
+            ),
+            TelegramSendOutcome::PermanentError(err)
+            | TelegramSendOutcome::RetryableError(err)
+            | TelegramSendOutcome::AmbiguousTransportError(err) => {
+                format!(
+                    "❌ 推送失败 (目标 Chat: <code>{}</code>)：{}",
+                    escape_html(&self.cfg.telegram_chat_id),
+                    escape_html(&err)
+                )
+            }
+        };
+
+        let queue = self.db.get_queue_counts().await.unwrap_or_default();
+        let total_ms = started.elapsed().as_millis();
+
+        format!(
+            "🧪 <b>BSC 监控系统自检报告</b>\n\n\
+             数据库：{db_line}\n\
+             HTTP RPC：{rpc_line}\n\
+             WebSocket：{ws_line}\n\
+             代币合约读取：{token_line}\n\
+             模拟提醒推送：{push_line}\n\
+             通知队列：待发 {} / 发送中 {} / 死信 {}\n\
+             当前落后：{} 区块\n\
+             总耗时：{total_ms} ms\n\
+             时间：{} (UTC+8)",
+            queue.pending,
+            queue.sending,
+            queue.dead_letter,
+            snap.block_lag,
+            format_beijing_time(Utc::now().timestamp()),
         )
     }
 

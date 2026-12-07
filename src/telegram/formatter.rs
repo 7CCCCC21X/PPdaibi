@@ -475,6 +475,8 @@ pub fn format_token_list(tokens: &[MonitoredToken]) -> String {
 
 pub fn format_help_message() -> String {
     "🤖 <b>BSC 代币转账监控机器人指令帮助</b>\n\n\
+     /menu — 打开快捷操作菜单面板\n\
+     /test — 全面自检（数据库/RPC/WS/合约读取）并发送模拟测试通知\n\
      /start — 启动并查看机器人摘要\n\
      /status — 查看运行状态、RPC 节点、区块同步与队列\n\
      /pause — 暂停转账提醒（链上继续同步）\n\
@@ -488,8 +490,81 @@ pub fn format_help_message() -> String {
      /remove 合约地址 — 删除（停用）监控代币\n\
      /list — 查看所有监控代币\n\
      /help — 查看本帮助说明\n\n\
-     <i>所有管理指令均受 TELEGRAM_ADMIN_IDS 白名单保护。</i>"
+     <i>所有管理指令与菜单按钮均受 TELEGRAM_ADMIN_IDS 白名单保护。</i>"
         .to_string()
+}
+
+/// Build the interactive inline keyboard menu shown by `/menu` and `/start`.
+pub fn build_menu_keyboard(paused: bool) -> serde_json::Value {
+    let toggle_btn = if paused {
+        serde_json::json!({ "text": "▶️ 恢复通知", "callback_data": "cmd:resume" })
+    } else {
+        serde_json::json!({ "text": "⏸ 暂停通知", "callback_data": "cmd:pause" })
+    };
+
+    serde_json::json!({
+        "inline_keyboard": [
+            [
+                { "text": "📊 运行状态", "callback_data": "cmd:status" },
+                { "text": "🧪 系统自检测试", "callback_data": "cmd:test" }
+            ],
+            [
+                { "text": "📈 监控统计", "callback_data": "cmd:stats" },
+                { "text": "📜 最近 10 笔", "callback_data": "cmd:recent" }
+            ],
+            [
+                { "text": "🪙 代币信息", "callback_data": "cmd:token" },
+                { "text": "📋 代币列表", "callback_data": "cmd:list" }
+            ],
+            [
+                toggle_btn,
+                { "text": "🔓 恢复全金额 (/min 0)", "callback_data": "cmd:min0" }
+            ],
+            [
+                { "text": "❓ 全部指令帮助", "callback_data": "cmd:help" }
+            ]
+        ]
+    })
+}
+
+/// Format a clearly labeled simulated transfer notification sent by `/test` to verify formatting
+/// and target chat delivery permissions without misleading operators.
+pub fn format_test_preview_alert(
+    token: Option<&MonitoredToken>,
+    latest_block: u64,
+    rpc_latency_ms: u64,
+) -> String {
+    let (sym, name, contract) = match token {
+        Some(t) => (
+            t.symbol.as_str(),
+            t.name.as_str(),
+            t.checksum_address.as_str(),
+        ),
+        None => (
+            "PREDICT",
+            "Predict",
+            "0x8888cef3923385c7F90ADE66d09f41fB16668888",
+        ),
+    };
+    let preview = format_transfer_alert(&TransferAlertView {
+        token_symbol: sym,
+        token_name: name,
+        token_checksum_address: contract,
+        transfer_type: TransferType::Transfer,
+        amount_formatted: "1,000,000",
+        usd_value: Some(Decimal::from(12_500u64)),
+        is_whale: false,
+        from_checksum: "0x0000000000000000000000000000000000001001",
+        to_checksum: "0x0000000000000000000000000000000000002002",
+        from_balance: Some("5,000,000"),
+        to_balance: Some("1,000,000"),
+        block_number: latest_block,
+        block_timestamp: Utc::now().timestamp(),
+        detect_latency_ms: rpc_latency_ms as i64,
+        tx_hash: "0x0000000000000000000000000000000000000000000000000000000000000000",
+        is_backfill: false,
+    });
+    format!("🧪 <b>【测试通知 · 非真实链上转账】</b>\n\n{preview}")
 }
 
 /// Helper kept for formatting exact U256 balances when needed in tests/commands.

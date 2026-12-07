@@ -5,7 +5,7 @@ pub mod formatter;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,6 +48,15 @@ struct TgSentMessage {
 pub struct TgUpdate {
     pub update_id: i64,
     pub message: Option<TgMessage>,
+    pub callback_query: Option<TgCallbackQuery>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgCallbackQuery {
+    pub id: String,
+    pub from: TgUser,
+    pub message: Option<TgMessage>,
+    pub data: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -96,14 +105,26 @@ impl TelegramClient {
     }
 
     pub async fn send_html(&self, chat_id: &str, html: &str) -> TelegramSendOutcome {
+        self.send_html_with_markup(chat_id, html, None).await
+    }
+
+    pub async fn send_html_with_markup(
+        &self,
+        chat_id: &str,
+        html: &str,
+        reply_markup: Option<Value>,
+    ) -> TelegramSendOutcome {
         let url = self.endpoint("sendMessage");
-        let payload = json!({
+        let mut payload = json!({
             "chat_id": chat_id,
             "text": html,
             "parse_mode": "HTML",
             "disable_web_page_preview": true,
             "link_preview_options": { "is_disabled": true }
         });
+        if let Some(markup) = reply_markup {
+            payload["reply_markup"] = markup;
+        }
 
         let resp = match self
             .http
@@ -192,12 +213,40 @@ impl TelegramClient {
         ))
     }
 
+    pub async fn answer_callback_query(
+        &self,
+        callback_query_id: &str,
+        text: Option<&str>,
+        show_alert: bool,
+    ) -> Result<()> {
+        let url = self.endpoint("answerCallbackQuery");
+        let mut payload = json!({
+            "callback_query_id": callback_query_id,
+            "show_alert": show_alert
+        });
+        if let Some(t) = text {
+            payload["text"] = json!(t);
+        }
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(SEND_TIMEOUT)
+            .json(&payload)
+            .send()
+            .await
+            .context("answerCallbackQuery failed")?;
+        if !resp.status().is_success() {
+            anyhow::bail!("answerCallbackQuery HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
     pub async fn get_updates(&self, offset: i64, poll_timeout_secs: u64) -> Result<Vec<TgUpdate>> {
         let url = self.endpoint("getUpdates");
         let payload = json!({
             "offset": offset,
             "timeout": poll_timeout_secs,
-            "allowed_updates": ["message"]
+            "allowed_updates": ["message", "callback_query"]
         });
         let resp = self
             .http
@@ -221,35 +270,68 @@ impl TelegramClient {
         Ok(body.result.unwrap_or_default())
     }
 
+    /// Register slash commands for the Telegram Menu button across default, private, and group chats,
+    /// and explicitly enable the native Telegram commands Menu button.
     pub async fn set_my_commands(&self) -> Result<()> {
         let url = self.endpoint("setMyCommands");
-        let commands = json!({
-            "commands": [
-                { "command": "start", "description": "启动机器人并查看摘要" },
-                { "command": "status", "description": "查看运行状态与节点同步" },
-                { "command": "pause", "description": "暂停转账通知" },
-                { "command": "resume", "description": "恢复转账通知" },
-                { "command": "stats", "description": "查看监控统计" },
-                { "command": "recent", "description": "查看最近10笔转账" },
-                { "command": "token", "description": "查看当前监控代币信息" },
-                { "command": "min", "description": "设置最低提醒数量 (/min 1000 或 /min 0)" },
-                { "command": "add", "description": "添加监控代币 (/add 合约地址)" },
-                { "command": "remove", "description": "删除监控代币 (/remove 合约地址)" },
-                { "command": "list", "description": "查看所有监控代币" },
-                { "command": "help", "description": "查看帮助信息" }
-            ]
+        let command_list = json!([
+            { "command": "menu", "description": "打开快捷操作菜单面板" },
+            { "command": "test", "description": "自检链上/数据库并发送测试提醒" },
+            { "command": "status", "description": "查看运行状态与节点同步" },
+            { "command": "stats", "description": "查看监控统计" },
+            { "command": "recent", "description": "查看最近10笔转账" },
+            { "command": "token", "description": "查看当前监控代币信息" },
+            { "command": "list", "description": "查看所有监控代币" },
+            { "command": "pause", "description": "暂停转账通知" },
+            { "command": "resume", "description": "恢复转账通知" },
+            { "command": "min", "description": "设置最低提醒数量 (/min 1000 或 /min 0)" },
+            { "command": "add", "description": "添加监控代币 (/add 合约地址)" },
+            { "command": "remove", "description": "删除监控代币 (/remove 合约地址)" },
+            { "command": "start", "description": "启动机器人并查看摘要" },
+            { "command": "help", "description": "查看帮助信息" }
+        ]);
+
+        let scopes = [
+            json!({ "type": "default" }),
+            json!({ "type": "all_private_chats" }),
+            json!({ "type": "all_group_chats" }),
+        ];
+
+        for scope in scopes {
+            let payload = json!({
+                "commands": command_list,
+                "scope": scope
+            });
+            let resp = self
+                .http
+                .post(&url)
+                .timeout(SEND_TIMEOUT)
+                .json(&payload)
+                .send()
+                .await
+                .context("setMyCommands failed")?;
+            if !resp.status().is_success() {
+                anyhow::bail!("setMyCommands HTTP {}", resp.status());
+            }
+        }
+
+        // Explicitly enable Telegram's native commands Menu button (☰ Menu)
+        let menu_url = self.endpoint("setChatMenuButton");
+        let menu_payload = json!({
+            "menu_button": { "type": "commands" }
         });
-        let resp = self
+        let menu_resp = self
             .http
-            .post(&url)
+            .post(&menu_url)
             .timeout(SEND_TIMEOUT)
-            .json(&commands)
+            .json(&menu_payload)
             .send()
             .await
-            .context("setMyCommands failed")?;
-        if !resp.status().is_success() {
-            anyhow::bail!("setMyCommands HTTP {}", resp.status());
+            .context("setChatMenuButton failed")?;
+        if !menu_resp.status().is_success() {
+            anyhow::bail!("setChatMenuButton HTTP {}", menu_resp.status());
         }
+
         Ok(())
     }
 }
