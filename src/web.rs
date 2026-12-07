@@ -34,6 +34,7 @@ use tracing::{info, warn};
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 const APP_JS: &str = include_str!("../web/app.js");
+const THEME_JS: &str = include_str!("../web/theme.js");
 
 const AUTH_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_MAX_FAILURES_PER_WINDOW: usize = 10;
@@ -254,6 +255,7 @@ pub fn build_web_routes() -> Router<HealthState> {
     Router::new()
         .route("/", get(serve_index))
         .route("/assets/style.css", get(serve_css))
+        .route("/assets/theme.js", get(serve_theme_js))
         .route("/assets/app.js", get(serve_js))
         .route("/api/overview", get(api_overview))
         .route("/api/tokens", get(api_tokens))
@@ -300,6 +302,19 @@ async fn serve_css() -> impl IntoResponse {
             (header::CACHE_CONTROL, "public, max-age=300"),
         ],
         STYLE_CSS,
+    )
+}
+
+async fn serve_theme_js() -> impl IntoResponse {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        THEME_JS,
     )
 }
 

@@ -1131,6 +1131,17 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .await
         .unwrap();
     assert_eq!(css_resp.status(), 200);
+    let theme_js_resp = client
+        .get(format!("{base}/assets/theme.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(theme_js_resp.status(), 200);
+    assert!(theme_js_resp
+        .text()
+        .await
+        .unwrap()
+        .contains("bsc_monitor_ui_prefs"));
     let js_resp = client
         .get(format!("{base}/assets/app.js"))
         .send()

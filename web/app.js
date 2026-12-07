@@ -2,12 +2,90 @@
   "use strict";
 
   const STORAGE_KEY = "bsc_monitor_web_admin_token";
+  const UI_PREFS_KEY = "bsc_monitor_ui_prefs";
   const ALL_TYPES = ["buy", "sell", "transfer", "mint", "burn", "unknown"];
   const VALID_TYPES = new Set(ALL_TYPES);
   const VALID_LIMITS = new Set([30, 50, 100, 200]);
   const VALID_VIEWS = new Set(["feed", "analytics", "addresses", "control", "health"]);
   const WRITABLE_VIEWS = new Set(["addresses", "control", "health"]);
+  const VALID_THEMES = ["dark", "dim", "light"];
+  const VALID_REFRESH_MS = [0, 3000, 5000, 10000, 30000];
   const ETH_ADDR_RE = /^0x[a-f0-9]{40}$/i;
+
+  const THEME_META = {
+    dark: {
+      short: "深色",
+      full: "深邃暗黑",
+      svg: `<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>`,
+    },
+    dim: {
+      short: "柔暗",
+      full: "柔暗护眼",
+      svg: `<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/>`,
+    },
+    light: {
+      short: "浅色",
+      full: "浅色日间",
+      svg: `<circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="7.05" y2="7.05"/><line x1="16.95" y1="16.95" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="7.05" y2="16.95"/><line x1="16.95" y1="7.05" x2="19.07" y2="4.93"/>`,
+    },
+  };
+
+  function clampBrightness(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return 100;
+    return Math.min(125, Math.max(70, Math.round(n / 5) * 5));
+  }
+
+  function defaultUiPrefs() {
+    const sysPref =
+      window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+        ? "light"
+        : "dark";
+    return {
+      theme: sysPref,
+      brightness: 100,
+      density: "comfortable",
+      fontSize: "md",
+      refreshMs: 5000,
+      lastActiveRefreshMs: 5000,
+    };
+  }
+
+  function readUiPrefs() {
+    const defs = defaultUiPrefs();
+    try {
+      const raw = localStorage.getItem(UI_PREFS_KEY);
+      if (!raw) return defs;
+      const p = JSON.parse(raw);
+      const refreshMs = VALID_REFRESH_MS.includes(Number(p.refreshMs))
+        ? Number(p.refreshMs)
+        : defs.refreshMs;
+      const lastActive =
+        VALID_REFRESH_MS.includes(Number(p.lastActiveRefreshMs)) && Number(p.lastActiveRefreshMs) > 0
+          ? Number(p.lastActiveRefreshMs)
+          : refreshMs > 0
+            ? refreshMs
+            : 5000;
+      return {
+        theme: VALID_THEMES.includes(p.theme) ? p.theme : defs.theme,
+        brightness: clampBrightness(p.brightness),
+        density: p.density === "compact" ? "compact" : "comfortable",
+        fontSize: ["sm", "md", "lg"].includes(p.fontSize) ? p.fontSize : "md",
+        refreshMs,
+        lastActiveRefreshMs: lastActive,
+      };
+    } catch {
+      return defs;
+    }
+  }
+
+  function saveUiPrefs(prefs) {
+    try {
+      localStorage.setItem(UI_PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      // Ignore private-mode storage restrictions
+    }
+  }
 
   function readStoredToken() {
     try {
@@ -40,12 +118,15 @@
     }
   }
 
+  const initialUiPrefs = readUiPrefs();
+
   const state = {
     adminToken: readStoredToken(),
     authConfigured: false,
     unlocked: false,
     paused: false,
-    autoRefresh: true,
+    uiPrefs: initialUiPrefs,
+    autoRefresh: initialUiPrefs.refreshMs > 0,
     soundEnabled: false,
     activeView: "feed",
     refreshTimer: null,
@@ -98,6 +179,106 @@
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function applyUiPrefs(persist = false) {
+    const p = state.uiPrefs;
+    const root = document.documentElement;
+    root.dataset.theme = p.theme;
+    root.dataset.density = p.density;
+    root.dataset.fontsize = p.fontSize;
+    root.dataset.brightnessActive = p.brightness !== 100 ? "1" : "0";
+    root.style.colorScheme = p.theme === "light" ? "light" : "dark";
+    root.style.setProperty("--ui-brightness", String(p.brightness / 100));
+
+    const meta = THEME_META[p.theme] || THEME_META.dark;
+    const themeIcon = $("theme-cycle-icon");
+    if (themeIcon) themeIcon.innerHTML = meta.svg;
+    const themeLbl = $("theme-cycle-label");
+    if (themeLbl) themeLbl.textContent = meta.short;
+    const themeDesc = $("display-theme-desc");
+    if (themeDesc) themeDesc.textContent = meta.full;
+
+    const brightSlider = $("range-brightness");
+    if (brightSlider) brightSlider.value = String(p.brightness);
+    const brightVal = $("brightness-val");
+    if (brightVal) brightVal.textContent = `${p.brightness}%`;
+    const dispLabel = $("display-settings-label");
+    if (dispLabel) {
+      dispLabel.textContent = p.brightness === 100 ? "亮度与显示" : `亮度 ${p.brightness}%`;
+    }
+
+    document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.setTheme === p.theme);
+    });
+    document.querySelectorAll("[data-brightness]").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.brightness) === p.brightness);
+    });
+    document.querySelectorAll("[data-set-density]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.setDensity === p.density);
+    });
+    document.querySelectorAll("[data-set-fontsize]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.setFontsize === p.fontSize);
+    });
+    document.querySelectorAll("[data-set-refresh]").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.setRefresh) === p.refreshMs);
+    });
+
+    state.autoRefresh = p.refreshMs > 0;
+    const autoBtn = $("btn-auto-refresh");
+    if (autoBtn) {
+      autoBtn.textContent = p.refreshMs > 0 ? `自动刷新：${Math.round(p.refreshMs / 1000)}s` : "自动刷新：关";
+    }
+
+    if (persist) saveUiPrefs(p);
+  }
+
+  function positionDisplayPopover() {
+    const pop = $("display-popover");
+    const btn = $("btn-display-settings");
+    if (!pop || !btn) return;
+    if (window.innerWidth <= 640) {
+      pop.style.top = "";
+      pop.style.left = "";
+      pop.style.right = "";
+      return;
+    }
+    const rect = btn.getBoundingClientRect();
+    const popW = pop.offsetWidth || 318;
+    const popH = pop.offsetHeight || 380;
+    const left = Math.max(12, Math.min(rect.right - popW, window.innerWidth - popW - 12));
+    const top = Math.max(12, Math.min(rect.bottom + 8, window.innerHeight - popH - 12));
+    pop.style.right = "auto";
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function openDisplayPopover() {
+    const pop = $("display-popover");
+    const btn = $("btn-display-settings");
+    if (!pop || !btn) return;
+    pop.classList.add("open");
+    btn.classList.add("is-active");
+    btn.setAttribute("aria-expanded", "true");
+    positionDisplayPopover();
+  }
+
+  function closeDisplayPopover() {
+    const pop = $("display-popover");
+    const btn = $("btn-display-settings");
+    if (!pop || !btn) return;
+    pop.classList.remove("open");
+    btn.classList.remove("is-active");
+    btn.setAttribute("aria-expanded", "false");
+  }
+
+  function toggleDisplayPopover() {
+    const pop = $("display-popover");
+    if (pop?.classList.contains("open")) {
+      closeDisplayPopover();
+    } else {
+      openDisplayPopover();
+    }
+  }
 
   function escapeHtml(str) {
     if (str === null || str === undefined) return "";
@@ -212,20 +393,94 @@
     }
   }
 
+  const TOAST_ICONS = {
+    ok: `<svg class="toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>`,
+    warn: `<svg class="toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`,
+    err: `<svg class="toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>`,
+  };
+
   function toast(message, kind = "ok") {
     const container = $("toast-container");
+    while (container.children.length >= 4) {
+      container.firstElementChild.remove();
+    }
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
-    el.textContent = message;
+    el.setAttribute("role", kind === "err" ? "alert" : "status");
+    el.innerHTML = `${TOAST_ICONS[kind] || TOAST_ICONS.ok}<span class="toast-msg"></span><button class="toast-close" type="button" aria-label="关闭提示"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>`;
+    el.querySelector(".toast-msg").textContent = message;
+
+    let remaining = kind === "ok" ? 4000 : 6500;
+    let startedAt = Date.now();
+    let timer = null;
+
+    const dismiss = () => {
+      if (timer) clearTimeout(timer);
+      el.remove();
+    };
+    const startTimer = () => {
+      startedAt = Date.now();
+      timer = setTimeout(dismiss, Math.max(800, remaining));
+    };
+
+    el.querySelector(".toast-close").addEventListener("click", dismiss);
+    el.addEventListener("mouseenter", () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+        remaining = Math.max(800, remaining - (Date.now() - startedAt));
+      }
+    });
+    el.addEventListener("mouseleave", () => {
+      if (!timer && el.isConnected) startTimer();
+    });
+
     container.appendChild(el);
-    setTimeout(() => el.remove(), 4200);
+    startTimer();
   }
 
-  async function copyText(text, label = "内容") {
+  async function copyText(text, label = "内容", triggerEl = null) {
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(text);
-      toast(`已复制${label}：${shortAddr(text)}`, "ok");
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
     } catch {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = String(text ?? "");
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+        ta.remove();
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      if (triggerEl) {
+        if (!triggerEl.dataset.origCopyText) {
+          triggerEl.dataset.origCopyText = triggerEl.textContent;
+        }
+        if (triggerEl._copyResetTimer) clearTimeout(triggerEl._copyResetTimer);
+        triggerEl.textContent = "已复制 ✓";
+        triggerEl.classList.add("copied");
+        triggerEl._copyResetTimer = setTimeout(() => {
+          triggerEl.textContent = triggerEl.dataset.origCopyText || "复制";
+          triggerEl.classList.remove("copied");
+          delete triggerEl._copyResetTimer;
+        }, 1400);
+      }
+      toast(`已复制${label}：${shortAddr(text)}`, "ok");
+    } else {
       toast("复制失败，请手动选中复制", "warn");
     }
   }
@@ -361,8 +616,19 @@
     }
   }
 
+  function syncSearchClearButton() {
+    const input = $("filter-search");
+    const clearBtn = $("btn-clear-search");
+    const kbdHint = $("search-kbd-hint");
+    if (!input || !clearBtn) return;
+    const hasVal = Boolean(input.value);
+    clearBtn.hidden = !hasVal;
+    if (kbdHint) kbdHint.hidden = hasVal;
+  }
+
   function syncFeedFilterControls() {
     $("filter-search").value = state.feedFilters.q;
+    syncSearchClearButton();
     if ([...$("filter-token").options].some((o) => o.value === state.feedFilters.token)) {
       $("filter-token").value = state.feedFilters.token;
     }
@@ -438,6 +704,7 @@
 
   function hasAnyOverlayOpen() {
     const ids = [
+      "display-popover",
       "confirm-modal",
       "address-modal",
       "backfill-modal",
@@ -446,6 +713,19 @@
       "transfer-drawer",
     ];
     return ids.some((id) => $(id)?.classList.contains("open"));
+  }
+
+  function setAdminTokenVisible(visible) {
+    const input = $("input-admin-token");
+    const btn = $("btn-toggle-token-vis");
+    if (!input || !btn) return;
+    input.type = visible ? "text" : "password";
+    btn.setAttribute("aria-pressed", String(visible));
+    btn.setAttribute("aria-label", visible ? "隐藏密码" : "显示密码");
+    const eyeOpen = btn.querySelector(".eye-open");
+    const eyeClosed = btn.querySelector(".eye-closed");
+    if (eyeOpen) eyeOpen.hidden = visible;
+    if (eyeClosed) eyeClosed.hidden = !visible;
   }
 
   function updateAuthUI() {
@@ -530,6 +810,7 @@
       return;
     }
     $("input-admin-token").value = "";
+    setAdminTokenVisible(false);
     $("auth-modal").classList.add("open");
     setTimeout(() => $("input-admin-token").focus(), 40);
   }
@@ -537,6 +818,9 @@
   function closeModal(id) {
     const el = $(id);
     if (el) el.classList.remove("open");
+    if (id === "auth-modal") {
+      setAdminTokenVisible(false);
+    }
     if (id === "confirm-modal" && state.confirmResolver) {
       const res = state.confirmResolver;
       state.confirmResolver = null;
@@ -551,6 +835,10 @@
   }
 
   function closeTopmostOverlay() {
+    if ($("display-popover")?.classList.contains("open")) {
+      closeDisplayPopover();
+      return;
+    }
     const modalIds = [
       "confirm-modal",
       "address-modal",
@@ -693,7 +981,7 @@
       { key: "transfer", label: "普通转账", count: breakdown.transfer || 0, color: "var(--info)" },
       { key: "mint", label: "铸造", count: breakdown.mint || 0, color: "var(--accent-gold)" },
       { key: "burn", label: "销毁", count: breakdown.burn || 0, color: "var(--warn)" },
-      { key: "unknown", label: "未知", count: breakdown.unknown || 0, color: "#475569" },
+      { key: "unknown", label: "未知", count: breakdown.unknown || 0, color: "var(--unknown-seg)" },
     ];
     const total = items.reduce((sum, x) => sum + x.count, 0);
 
@@ -771,7 +1059,7 @@
     $("kpi-whales").textContent = `大额 ${formatInt(data.stats.whale_events)}`;
 
     $("kpi-notify-state").textContent = data.paused ? "已暂停" : "监听提醒中";
-    $("kpi-notify-state").style.color = data.paused ? "var(--warn)" : "var(--ok)";
+    $("kpi-notify-state").style.color = data.paused ? "var(--warn-text)" : "var(--ok-text)";
     const notifyDot = $("kpi-notify-dot");
     if (notifyDot) {
       notifyDot.className = data.paused ? "status-dot warn" : "status-dot ok";
@@ -860,7 +1148,7 @@
           const errHtml = n.last_error
             ? isRangeLimit
               ? `<div class="node-warn-note">BSC 公共节点日志跨度限流 (-32005)，已自动二分重试，不影响正常监控</div>`
-              : `<div style="color:#fda4af;font-size:11.5px;margin-top:3px;">${escapeHtml(n.last_error)}</div>`
+              : `<div class="node-err-note">${escapeHtml(n.last_error)}</div>`
             : "";
           return `
             <div class="node-row">
@@ -1014,12 +1302,12 @@
     }
     if (st === "pending" || st === "sending") {
       return compact
-        ? `<span style="color:var(--warn);">队列待发</span>`
+        ? `<span style="color:var(--warn-text);">队列待发</span>`
         : `<span class="badge badge-burn">TG 队列待发</span>`;
     }
     if (st === "sent") {
       return compact
-        ? `<span style="color:var(--ok);">已送达</span>`
+        ? `<span style="color:var(--ok-text);">已送达</span>`
         : `<span class="badge badge-buy">已送达 TG</span>`;
     }
     if (st === "filtered") {
@@ -1221,7 +1509,7 @@
       : "暂不可用（已过滤或节点超时）";
 
     const usdBlock = r.usd_formatted
-      ? `<div class="mono" style="font-size:13px;color:var(--accent-gold);margin-top:4px;">估值 ${escapeHtml(r.usd_formatted)} USD（转账时 DexScreener 参考价）</div>`
+      ? `<div class="mono" style="font-size:13px;color:var(--accent-text);margin-top:4px;">估值 ${escapeHtml(r.usd_formatted)} USD（转账时 DexScreener 参考价）</div>`
       : r.filtered_out
         ? `<div style="font-size:12px;color:var(--text-muted);margin-top:4px;">已过滤事件自动跳过行情与余额查询以节省 RPC 额度</div>`
         : `<div style="font-size:12px;color:var(--text-muted);margin-top:4px;">暂无参考 USD 估值</div>`;
@@ -1736,6 +2024,8 @@
   async function refreshAll(silent = false) {
     if (state.refreshInFlight) return;
     state.refreshInFlight = true;
+    const refreshBtn = $("btn-refresh");
+    if (refreshBtn) refreshBtn.classList.add("is-spinning");
     const needTransfers =
       state.activeView === "feed" ||
       (state.activeDrawerTxKey && $("transfer-drawer").classList.contains("open"));
@@ -1780,6 +2070,7 @@
       if (!silent) toast(`刷新数据失败：${e.message}`, "err");
     } finally {
       state.refreshInFlight = false;
+      if (refreshBtn) refreshBtn.classList.remove("is-spinning");
     }
   }
 
@@ -2195,13 +2486,14 @@
 
   function scheduleNextRefresh() {
     stopAutoRefresh();
-    if (!state.autoRefresh || document.hidden) return;
+    const interval = Number(state.uiPrefs.refreshMs) || 0;
+    if (!state.autoRefresh || interval <= 0 || document.hidden) return;
     state.refreshTimer = setTimeout(async () => {
       state.refreshTimer = null;
       if (!state.autoRefresh || document.hidden) return;
       await refreshAll(true);
       scheduleNextRefresh();
-    }, 5000);
+    }, interval);
   }
 
   function startAutoRefresh() {
@@ -2236,20 +2528,126 @@
       }
     });
 
+    // Appearance: Theme Cycle + Display & Brightness Settings Popover
+    $("btn-theme-cycle").addEventListener("click", () => {
+      const idx = VALID_THEMES.indexOf(state.uiPrefs.theme);
+      state.uiPrefs.theme = VALID_THEMES[(idx + 1) % VALID_THEMES.length];
+      applyUiPrefs(true);
+      toast(`已切换外观主题：${THEME_META[state.uiPrefs.theme].full}`, "ok");
+    });
+
+    $("btn-display-settings").addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleDisplayPopover();
+    });
+    $("btn-close-display").addEventListener("click", closeDisplayPopover);
+
+    document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.setTheme;
+        if (!VALID_THEMES.includes(next)) return;
+        state.uiPrefs.theme = next;
+        applyUiPrefs(true);
+      });
+    });
+
+    $("range-brightness").addEventListener("input", () => {
+      state.uiPrefs.brightness = clampBrightness($("range-brightness").value);
+      applyUiPrefs(true);
+    });
+
+    document.querySelectorAll("[data-brightness]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.uiPrefs.brightness = clampBrightness(btn.dataset.brightness);
+        applyUiPrefs(true);
+      });
+    });
+
+    document.querySelectorAll("[data-set-density]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.uiPrefs.density = btn.dataset.setDensity === "compact" ? "compact" : "comfortable";
+        applyUiPrefs(true);
+      });
+    });
+
+    document.querySelectorAll("[data-set-fontsize]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.setFontsize;
+        if (!["sm", "md", "lg"].includes(next)) return;
+        state.uiPrefs.fontSize = next;
+        applyUiPrefs(true);
+      });
+    });
+
+    document.querySelectorAll("[data-set-refresh]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const ms = Number(btn.dataset.setRefresh);
+        if (!VALID_REFRESH_MS.includes(ms)) return;
+        state.uiPrefs.refreshMs = ms;
+        if (ms > 0) state.uiPrefs.lastActiveRefreshMs = ms;
+        applyUiPrefs(true);
+        if (ms > 0) {
+          startAutoRefresh();
+        } else {
+          stopAutoRefresh();
+        }
+      });
+    });
+
+    $("btn-reset-display").addEventListener("click", () => {
+      state.uiPrefs = defaultUiPrefs();
+      applyUiPrefs(true);
+      startAutoRefresh();
+      toast("已恢复默认外观与亮度设置", "ok");
+    });
+
+    // Close display popover on outside click & keep anchored on resize/scroll
+    document.addEventListener("mousedown", (e) => {
+      const pop = $("display-popover");
+      const btn = $("btn-display-settings");
+      if (pop.classList.contains("open") && !pop.contains(e.target) && !btn.contains(e.target)) {
+        closeDisplayPopover();
+      }
+    });
+    window.addEventListener("resize", () => {
+      if ($("display-popover").classList.contains("open")) positionDisplayPopover();
+    });
+    window.addEventListener(
+      "scroll",
+      () => {
+        const backTop = $("btn-back-top");
+        if (backTop) backTop.classList.toggle("visible", window.scrollY > 360);
+        if ($("display-popover").classList.contains("open") && window.innerWidth > 640) {
+          positionDisplayPopover();
+        }
+      },
+      { passive: true }
+    );
+    $("btn-back-top").addEventListener("click", () => {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+
     $("btn-refresh").addEventListener("click", () => refreshAll(false));
     $("btn-reconnect-now").addEventListener("click", () => refreshAll(false));
     $("btn-auto-refresh").addEventListener("click", () => {
-      state.autoRefresh = !state.autoRefresh;
-      $("btn-auto-refresh").textContent = `自动刷新：${state.autoRefresh ? "5s" : "关"}`;
-      if (state.autoRefresh) {
-        startAutoRefresh();
-      } else {
+      if (state.uiPrefs.refreshMs > 0) {
+        state.uiPrefs.lastActiveRefreshMs = state.uiPrefs.refreshMs;
+        state.uiPrefs.refreshMs = 0;
+        applyUiPrefs(true);
         stopAutoRefresh();
+      } else {
+        const restored = VALID_REFRESH_MS.includes(state.uiPrefs.lastActiveRefreshMs) && state.uiPrefs.lastActiveRefreshMs > 0
+          ? state.uiPrefs.lastActiveRefreshMs
+          : 5000;
+        state.uiPrefs.refreshMs = restored;
+        applyUiPrefs(true);
+        startAutoRefresh();
       }
     });
     $("btn-sound").addEventListener("click", () => {
       state.soundEnabled = !state.soundEnabled;
       $("sound-label").textContent = `提示音：${state.soundEnabled ? "开" : "关"}`;
+      $("btn-sound").classList.toggle("is-active", state.soundEnabled);
       if (state.soundEnabled) playChime(false);
     });
 
@@ -2397,7 +2795,12 @@
       if (res) res(true);
     });
 
-    // Auth modal
+    // Auth modal + Password visibility toggle
+    $("btn-toggle-token-vis").addEventListener("click", () => {
+      const input = $("input-admin-token");
+      setAdminTokenVisible(input.type === "password");
+      input.focus();
+    });
     $("btn-auth").addEventListener("click", async () => {
       if (state.unlocked) {
         state.unlocked = false;
@@ -2486,10 +2889,18 @@
       if (e.key === "Enter") addToken($("input-add-token").value, $("btn-add-token"));
     });
 
-    // Feed server-side filters
+    // Feed server-side filters + clear search button
     $("filter-search").addEventListener("input", () => {
       state.feedFilters.q = $("filter-search").value;
+      syncSearchClearButton();
       applyFeedFilterChange(true);
+    });
+    $("btn-clear-search").addEventListener("click", () => {
+      $("filter-search").value = "";
+      state.feedFilters.q = "";
+      syncSearchClearButton();
+      applyFeedFilterChange(false);
+      $("filter-search").focus();
     });
     $("filter-token").addEventListener("change", () => {
       state.feedFilters.token = $("filter-token").value;
@@ -2568,7 +2979,7 @@
       const copyBtn = e.target.closest("[data-copy]");
       if (copyBtn) {
         e.stopPropagation();
-        copyText(copyBtn.dataset.copy, copyBtn.dataset.label || "内容");
+        copyText(copyBtn.dataset.copy, copyBtn.dataset.label || "内容", copyBtn);
         return;
       }
 
@@ -2677,6 +3088,7 @@
   }
 
   async function init() {
+    applyUiPrefs(false);
     bindEvents();
     applyRouteFromHash(true, true);
     const startupTasks = [refreshAll(true), loadAddresses()];
