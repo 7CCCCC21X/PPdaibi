@@ -20,6 +20,7 @@ RUN mkdir -p src migrations/postgres migrations/sqlite \
 
 # Build real application binary
 COPY migrations ./migrations
+COPY web ./web
 COPY src ./src
 RUN cargo build --release --bin bsc-token-monitor
 

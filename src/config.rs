@@ -42,6 +42,8 @@ pub struct Config {
     pub max_retry_attempts: i32,
     pub retry_on_ambiguous_send: bool,
     pub known_dex_pools: HashSet<Address>,
+    /// Optional password/token protecting web dashboard control operations (`WEB_ADMIN_TOKEN`)
+    pub web_admin_token: Option<String>,
 }
 
 /// Mask sensitive URL parts (userinfo, query string, long path tokens) for safe logging.
@@ -87,6 +89,10 @@ impl fmt::Debug for Config {
             .field("port", &self.port)
             .field("whale_threshold_usd", &self.whale_threshold_usd)
             .field("whale_threshold_amount", &self.whale_threshold_amount)
+            .field(
+                "web_admin_token",
+                &self.web_admin_token.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -195,6 +201,10 @@ impl Config {
             _ => HashSet::new(),
         };
 
+        let web_admin_token = get("WEB_ADMIN_TOKEN")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         Ok(Self {
             telegram_bot_token,
             telegram_chat_id,
@@ -226,6 +236,7 @@ impl Config {
             max_retry_attempts,
             retry_on_ambiguous_send,
             known_dex_pools,
+            web_admin_token,
         })
     }
 }

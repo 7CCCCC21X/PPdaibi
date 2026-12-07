@@ -8,3 +8,4 @@ pub mod monitor;
 pub mod rpc;
 pub mod telegram;
 pub mod types;
+pub mod web;

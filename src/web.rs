@@ -1,0 +1,603 @@
+use crate::health::{run_active_check, HealthState};
+use crate::math::{format_usd, normalize_decimal_string};
+use crate::telegram::formatter::{
+    beijing_today_start_utc, format_beijing_time, format_test_preview_alert,
+};
+use crate::telegram::TelegramSendOutcome;
+use crate::types::{address_key, parse_address, TransferType, BSC_CHAIN_ID};
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::str::FromStr;
+use std::sync::Arc;
+use tracing::info;
+
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const STYLE_CSS: &str = include_str!("../web/style.css");
+const APP_JS: &str = include_str!("../web/app.js");
+
+pub fn build_web_routes() -> Router<HealthState> {
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/assets/style.css", get(serve_css))
+        .route("/assets/app.js", get(serve_js))
+        .route("/api/overview", get(api_overview))
+        .route("/api/tokens", get(api_tokens))
+        .route("/api/transfers", get(api_transfers))
+        .route("/api/check", get(api_check))
+        .route("/api/auth/verify", post(api_auth_verify))
+        .route("/api/control/pause", post(api_control_pause))
+        .route("/api/control/resume", post(api_control_resume))
+        .route("/api/control/min", post(api_control_min))
+        .route("/api/control/tokens", post(api_control_add_token))
+        .route(
+            "/api/control/tokens/{address}",
+            delete(api_control_remove_token),
+        )
+        .route("/api/control/test", post(api_control_send_test))
+}
+
+async fn serve_index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn serve_css() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        STYLE_CSS,
+    )
+}
+
+async fn serve_js() -> impl IntoResponse {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        APP_JS,
+    )
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_admin_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(val) = headers.get("x-admin-token").and_then(|v| v.to_str().ok()) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(bearer) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
+            let trimmed = bearer.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn verify_admin(
+    headers: &HeaderMap,
+    configured_token: Option<&str>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let Some(expected) = configured_token else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "尚未配置 WEB_ADMIN_TOKEN 环境变量，请在 Railway Variables 中设置 WEB_ADMIN_TOKEN 后即可解锁网页控制"
+            })),
+        ));
+    };
+    let Some(provided) = extract_admin_token(headers) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "请先解锁管理员控制权限" })),
+        ));
+    };
+    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "WEB_ADMIN_TOKEN 验证失败，请核对密码" })),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct HttpNodeView {
+    url: String,
+    healthy: bool,
+    consecutive_failures: u32,
+    last_latency_ms: Option<u64>,
+    last_error: Option<String>,
+}
+
+async fn api_overview(State(st): State<HealthState>) -> Json<Value> {
+    let db_ok = st.db.ping().await.is_ok();
+    let stats = if db_ok {
+        st.db
+            .get_stats_summary(beijing_today_start_utc())
+            .await
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let snap = st.rpc_state.snapshot();
+    let http_nodes: Vec<HttpNodeView> = st
+        .http_pool
+        .node_statuses()
+        .into_iter()
+        .map(|n| HttpNodeView {
+            url: n.url_redacted,
+            healthy: n.healthy,
+            consecutive_failures: n.consecutive_failures,
+            last_latency_ms: n.last_latency_ms,
+            last_error: n.last_error,
+        })
+        .collect();
+
+    Json(json!({
+        "chain_id": BSC_CHAIN_ID,
+        "uptime_secs": st.started_at.elapsed().as_secs(),
+        "paused": st.monitor_state.is_paused(),
+        "min_transfer_amount": st.monitor_state.min_transfer_amount(),
+        "auth_configured": st.cfg.web_admin_token.is_some(),
+        "db_ok": db_ok,
+        "db_backend": st.db.backend_name(),
+        "telemetry": {
+            "ws_enabled": snap.ws_enabled,
+            "ws_connected": snap.ws_connected,
+            "active_ws_url": snap.active_ws_url,
+            "ws_disconnected_secs": snap.ws_disconnected_secs,
+            "latest_chain_block": snap.latest_chain_block,
+            "last_processed_block": snap.last_processed_block,
+            "block_lag": snap.block_lag,
+        },
+        "http_nodes": http_nodes,
+        "stats": {
+            "total_events": stats.total_events,
+            "today_events": stats.today_events,
+            "notified_events": stats.notified_events,
+            "filtered_events": stats.filtered_events,
+            "reorged_events": stats.reorged_events,
+            "whale_events": stats.whale_events,
+            "ws_reconnects": stats.ws_reconnects,
+            "http_backfill_runs": stats.http_backfill_runs,
+            "http_backfill_events": stats.http_backfill_events,
+            "rpc_errors": stats.rpc_errors,
+            "notifications_sent": stats.notifications_sent,
+            "notifications_failed": stats.notifications_failed,
+            "last_event_at": stats.last_event_at,
+            "queue": {
+                "pending": stats.queue.pending,
+                "sending": stats.queue.sending,
+                "sent": stats.queue.sent,
+                "dead_letter": stats.queue.dead_letter,
+            },
+            "type_breakdown": {
+                "transfer": stats.type_breakdown.transfer,
+                "buy": stats.type_breakdown.buy,
+                "sell": stats.type_breakdown.sell,
+                "mint": stats.type_breakdown.mint,
+                "burn": stats.type_breakdown.burn,
+                "unknown": stats.type_breakdown.unknown,
+            }
+        }
+    }))
+}
+
+#[derive(Serialize)]
+struct TokenView {
+    address: String,
+    checksum_address: String,
+    name: String,
+    symbol: String,
+    decimals: u8,
+    min_transfer_amount: Option<String>,
+    enabled: bool,
+    price_usd: Option<String>,
+    event_count: i64,
+}
+
+async fn api_tokens(
+    State(st): State<HealthState>,
+) -> Result<Json<Vec<TokenView>>, (StatusCode, Json<Value>)> {
+    let tokens = st.db.list_all_tokens().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("查询代币列表失败: {e}") })),
+        )
+    })?;
+
+    let mut out = Vec::with_capacity(tokens.len());
+    for t in tokens {
+        let price_usd = if let Ok(addr) = t.parsed_address() {
+            st.enrichment
+                .get_market_data(addr)
+                .await
+                .price_usd
+                .map(|p| p.normalize().to_string())
+        } else {
+            None
+        };
+        let event_count = st.db.count_events_for_token(&t.address).await.unwrap_or(0);
+        out.push(TokenView {
+            address: t.address,
+            checksum_address: t.checksum_address,
+            name: t.name,
+            symbol: t.symbol,
+            decimals: t.decimals,
+            min_transfer_amount: t.min_transfer_amount,
+            enabled: t.enabled,
+            price_usd,
+            event_count,
+        });
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct TransfersQuery {
+    limit: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct TransferView {
+    id: i64,
+    tx_hash: String,
+    log_index: i32,
+    block_number: i64,
+    block_timestamp: i64,
+    time_beijing: String,
+    token_address: String,
+    token_symbol: String,
+    from_address: String,
+    to_address: String,
+    amount_formatted: String,
+    usd_formatted: Option<String>,
+    transfer_type: String,
+    transfer_type_zh: &'static str,
+    is_whale: bool,
+    from_balance: Option<String>,
+    to_balance: Option<String>,
+    detect_latency_ms: i64,
+    source: String,
+    notified: bool,
+    filtered_out: bool,
+}
+
+async fn api_transfers(
+    State(st): State<HealthState>,
+    Query(q): Query<TransfersQuery>,
+) -> Result<Json<Vec<TransferView>>, (StatusCode, Json<Value>)> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let rows = st.db.get_recent_transfers(limit).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("查询转账记录失败: {e}") })),
+        )
+    })?;
+
+    let views = rows
+        .into_iter()
+        .map(|r| {
+            let tt = TransferType::from_str(&r.transfer_type).unwrap_or(TransferType::Unknown);
+            let usd_formatted = r
+                .usd_value
+                .as_deref()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .map(format_usd);
+            TransferView {
+                id: r.id,
+                tx_hash: r.tx_hash,
+                log_index: r.log_index,
+                block_number: r.block_number,
+                block_timestamp: r.block_timestamp,
+                time_beijing: format_beijing_time(r.block_timestamp),
+                token_address: r.token_address,
+                token_symbol: r.token_symbol,
+                from_address: r.from_address,
+                to_address: r.to_address,
+                amount_formatted: r.amount_formatted,
+                usd_formatted,
+                transfer_type: r.transfer_type,
+                transfer_type_zh: tt.zh_label(),
+                is_whale: r.is_whale,
+                from_balance: r.from_balance,
+                to_balance: r.to_balance,
+                detect_latency_ms: r.detect_latency_ms,
+                source: r.source,
+                notified: r.notified,
+                filtered_out: r.filtered_out,
+            }
+        })
+        .collect();
+    Ok(Json(views))
+}
+
+async fn api_check(State(st): State<HealthState>) -> impl IntoResponse {
+    let report = run_active_check(
+        &st.db,
+        &st.http_pool,
+        &st.rpc_state,
+        &st.monitor_state,
+        &st.tg,
+        st.started_at,
+    )
+    .await;
+    let code = if report.overall_status == "unhealthy" {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (code, Json(report))
+}
+
+async fn api_auth_verify(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn api_control_pause(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    st.db.set_paused(true).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("数据库保存失败: {e}") })),
+        )
+    })?;
+    st.monitor_state.set_paused(true);
+    info!("Paused notifications via Web Console");
+    Ok(Json(json!({ "ok": true, "paused": true })))
+}
+
+async fn api_control_resume(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    st.db.set_paused(false).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("数据库保存失败: {e}") })),
+        )
+    })?;
+    st.monitor_state.set_paused(false);
+    info!("Resumed notifications via Web Console");
+    Ok(Json(json!({ "ok": true, "paused": false })))
+}
+
+#[derive(Deserialize)]
+struct SetMinBody {
+    amount: String,
+    token_address: Option<String>,
+}
+
+async fn api_control_min(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+    Json(body): Json<SetMinBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    let normalized = normalize_decimal_string(&body.amount).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("数量格式无效: {e}") })),
+        )
+    })?;
+
+    if let Some(raw_addr) = body.token_address.filter(|s| !s.trim().is_empty()) {
+        let addr = parse_address(&raw_addr).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "代币合约地址格式无效" })),
+            )
+        })?;
+        let key = address_key(addr);
+        let override_val = if normalized == "0" {
+            None
+        } else {
+            Some(normalized.as_str())
+        };
+        let found = st
+            .db
+            .set_token_min_amount(&key, override_val)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("数据库更新失败: {e}") })),
+                )
+            })?;
+        if !found {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "未找到该监控代币" })),
+            ));
+        }
+        if let Ok(Some(updated)) = st.db.get_token(&key).await {
+            st.monitor_state.upsert_token(updated);
+        }
+        info!(token = %key, min = %normalized, "Updated per-token min threshold via Web Console");
+        return Ok(Json(json!({
+            "ok": true,
+            "token_address": key,
+            "min_transfer_amount": normalized
+        })));
+    }
+
+    st.db
+        .set_min_transfer_amount(&normalized)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("数据库保存失败: {e}") })),
+            )
+        })?;
+    st.monitor_state.set_min_transfer_amount(normalized.clone());
+    info!(min = %normalized, "Updated global min threshold via Web Console");
+    Ok(Json(json!({
+        "ok": true,
+        "min_transfer_amount": normalized
+    })))
+}
+
+#[derive(Deserialize)]
+struct AddTokenBody {
+    address: String,
+}
+
+async fn api_control_add_token(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+    Json(body): Json<AddTokenBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    let addr = parse_address(&body.address).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "无效的 BSC 合约地址，请输入完整 0x 开头的 42 位地址" })),
+        )
+    })?;
+
+    let token = st
+        .http_pool
+        .fetch_token_metadata(addr, None)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("读取链上 ERC-20 代币信息失败: {e}") })),
+            )
+        })?;
+
+    st.db.upsert_token(&token).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("保存代币失败: {e}") })),
+        )
+    })?;
+
+    st.monitor_state.upsert_token(token.clone());
+
+    let ps = Arc::clone(st.enrichment.price_service());
+    tokio::spawn(async move {
+        let _ = ps.refresh_token(addr).await;
+    });
+
+    info!(symbol = %token.symbol, address = %token.checksum_address, "Added monitored token via Web Console");
+    Ok(Json(json!({
+        "ok": true,
+        "address": token.address,
+        "checksum_address": token.checksum_address,
+        "name": token.name,
+        "symbol": token.symbol,
+        "decimals": token.decimals
+    })))
+}
+
+async fn api_control_remove_token(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+    Path(raw_addr): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    let addr = parse_address(&raw_addr).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "无效的 BSC 合约地址" })),
+        )
+    })?;
+
+    let key = address_key(addr);
+    let disabled = st.db.disable_token(&key).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("数据库更新失败: {e}") })),
+        )
+    })?;
+    if !disabled {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "该代币当前不在启用的监控列表中" })),
+        ));
+    }
+    st.monitor_state.remove_token(addr);
+    info!(address = %key, "Disabled monitored token via Web Console");
+    Ok(Json(json!({ "ok": true, "address": key })))
+}
+
+async fn api_control_send_test(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    let started = std::time::Instant::now();
+    let latest_block = st
+        .http_pool
+        .get_block_number()
+        .await
+        .unwrap_or_else(|_| st.rpc_state.latest_chain_block());
+    let rpc_ms = started.elapsed().as_millis() as u64;
+    let tokens = st.monitor_state.active_tokens();
+    let preview = format_test_preview_alert(tokens.first(), latest_block, rpc_ms);
+
+    match st.tg.send_html(&st.cfg.telegram_chat_id, &preview).await {
+        TelegramSendOutcome::Sent(msg_id) => Ok(Json(json!({
+            "ok": true,
+            "message_id": msg_id
+        }))),
+        TelegramSendOutcome::RateLimited {
+            retry_after_secs,
+            description,
+        } => Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": format!("Telegram 触发限流 ({retry_after_secs}s): {description}")
+            })),
+        )),
+        TelegramSendOutcome::PermanentError(err)
+        | TelegramSendOutcome::RetryableError(err)
+        | TelegramSendOutcome::AmbiguousTransportError(err) => Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": format!("发送到 Telegram 失败: {err}")
+            })),
+        )),
+    }
+}

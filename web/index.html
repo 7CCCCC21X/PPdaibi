@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BSC 代币转账实时监控控制台 · Chain ID 56</title>
+  <meta name="description" content="BNB Smart Chain (BSC) ERC-20 代币转账实时监控与 Telegram 机器人控制台：实时交易流、多代币管理、阈值配置、节点健康与全链路状态检测。" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">BSC</div>
+        <div>
+          <h1 class="brand-title">BSC 代币转账监控控制台</h1>
+          <div class="brand-meta">
+            <span><span id="ws-dot" class="status-dot"></span> <span id="ws-label">连接状态加载中...</span></span>
+            <span>·</span>
+            <span class="mono">Chain ID 56</span>
+            <span>·</span>
+            <span>运行 <span id="uptime-text" class="mono">-</span></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-auto-refresh" class="btn" type="button" title="切换 5 秒自动刷新">自动刷新：开</button>
+        <button id="btn-refresh" class="btn" type="button">立即刷新</button>
+        <button id="btn-run-check" class="btn" type="button">全链路检测</button>
+        <button id="btn-auth" class="btn btn-primary" type="button">解锁控制权限</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="kpi-strip" aria-label="核心运行指标">
+        <article class="kpi-card">
+          <div class="kpi-label">
+            <span>最新区块高度</span>
+            <span id="kpi-lag" class="mono">落后 - 块</span>
+          </div>
+          <div id="kpi-latest-block" class="kpi-value mono">-</div>
+          <div class="kpi-sub">已处理：<span id="kpi-processed-block" class="mono">-</span></div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">
+            <span>今日捕获转账</span>
+            <span id="kpi-whales" class="mono">大额 - 笔</span>
+          </div>
+          <div id="kpi-today-events" class="kpi-value mono">-</div>
+          <div class="kpi-sub">累计 <span id="kpi-total-events" class="mono">-</span> 笔 · 补查 <span id="kpi-backfill-events" class="mono">-</span> 笔</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">
+            <span>提醒通知状态</span>
+            <span id="kpi-token-count" class="mono">- 个代币</span>
+          </div>
+          <div id="kpi-notify-state" class="kpi-value">-</div>
+          <div class="kpi-sub">全局最低阈值：<span id="kpi-min-amount" class="mono">-</span></div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">
+            <span>Telegram 推送队列</span>
+            <span id="kpi-db-badge" class="mono">DB -</span>
+          </div>
+          <div id="kpi-queue-sent" class="kpi-value mono">-</div>
+          <div class="kpi-sub">待发 <span id="kpi-queue-pending" class="mono">-</span> · 死信 <span id="kpi-queue-dead" class="mono">-</span> · 重组 <span id="kpi-reorgs" class="mono">-</span></div>
+        </article>
+      </section>
+
+      <div class="workspace">
+        <!-- Left Main Column: Live Transfers -->
+        <section class="panel" aria-label="实时链上转账记录">
+          <div class="panel-header">
+            <h2 class="panel-title">实时链上转账记录</h2>
+            <span id="transfers-meta" class="mono" style="font-size:12px;color:var(--text-muted);">最近 50 笔 · 北京时间 (UTC+8)</span>
+          </div>
+
+          <div class="filter-bar">
+            <input id="filter-search" class="input mono" type="search" placeholder="搜索交易哈希、转出或接收地址..." />
+            <select id="filter-token" class="select" aria-label="按代币筛选">
+              <option value="">全部监控代币</option>
+            </select>
+            <select id="filter-type" class="select" aria-label="按类型筛选">
+              <option value="">全部类型</option>
+              <option value="buy">买入</option>
+              <option value="sell">卖出</option>
+              <option value="transfer">普通转账</option>
+              <option value="mint">铸造</option>
+              <option value="burn">销毁</option>
+              <option value="unknown">未知</option>
+            </select>
+            <select id="filter-limit" class="select" aria-label="显示条数" style="width:92px;">
+              <option value="30">30 条</option>
+              <option value="50" selected>50 条</option>
+              <option value="100">100 条</option>
+            </select>
+          </div>
+
+          <div class="table-wrap">
+            <table class="transfer-table">
+              <thead>
+                <tr>
+                  <th>时间 (UTC+8)</th>
+                  <th>类型</th>
+                  <th>数量 / 估值</th>
+                  <th>转出 / 接收地址</th>
+                  <th>区块 / 延迟</th>
+                  <th>链上链接</th>
+                </tr>
+              </thead>
+              <tbody id="transfers-tbody">
+                <tr>
+                  <td colspan="6" class="empty-state">正在加载实时链上数据...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Right Sidebar: Controls, Tokens & Diagnostics -->
+        <aside>
+          <section class="panel" aria-label="机器人快捷控制">
+            <div class="panel-header">
+              <h2 class="panel-title">控制面板</h2>
+              <span id="control-lock-badge" class="badge badge-unknown">只读模式</span>
+            </div>
+            <div class="panel-body">
+              <div id="auth-notice" class="auth-banner" style="display:none;">
+                <span id="auth-notice-text">请先解锁控制权限以执行操作</span>
+                <button id="btn-banner-unlock" class="btn btn-sm btn-primary" type="button">解锁</button>
+              </div>
+
+              <div class="control-group">
+                <span class="control-label">提醒开关与推送测试</span>
+                <div class="inline-row">
+                  <button id="btn-toggle-pause" class="btn" type="button" style="flex:1;">暂停 / 恢复</button>
+                  <button id="btn-send-test" class="btn" type="button" style="flex:1;">发送测试提醒</button>
+                </div>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="control-group">
+                <label class="control-label" for="input-min-amount">全局最低提醒数量（0 表示监控全部非零转账）</label>
+                <div class="inline-row">
+                  <input id="input-min-amount" class="input mono" type="text" placeholder="例如 0 或 1000" />
+                  <button id="btn-save-min" class="btn btn-primary" type="button">保存</button>
+                </div>
+                <div class="preset-row">
+                  <button class="btn btn-sm preset-min" data-min="0" type="button">全部 (0)</button>
+                  <button class="btn btn-sm preset-min" data-min="1000" type="button">1,000</button>
+                  <button class="btn btn-sm preset-min" data-min="10000" type="button">10,000</button>
+                  <button class="btn btn-sm preset-min" data-min="100000" type="button">100,000</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel" aria-label="监控代币管理">
+            <div class="panel-header">
+              <h2 class="panel-title">监控代币管理</h2>
+              <span class="mono" style="font-size:12px;color:var(--text-muted);">热更新 WS 订阅</span>
+            </div>
+            <div class="panel-body">
+              <label class="control-label" for="input-add-token">添加 BSC ERC-20 代币合约（自动读取名称、精度）</label>
+              <div class="inline-row">
+                <input id="input-add-token" class="input mono" type="text" placeholder="0x..." />
+                <button id="btn-add-token" class="btn btn-primary" type="button">添加</button>
+              </div>
+              <div id="token-list" class="token-list">
+                <div class="empty-state" style="padding:20px;">加载监控代币列表...</div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel" aria-label="全链路检测与 RPC 节点">
+            <div class="panel-header">
+              <h2 class="panel-title">链路健康与节点检测</h2>
+              <button id="btn-panel-check" class="btn btn-sm" type="button">执行实时检测</button>
+            </div>
+            <div class="panel-body">
+              <div id="check-report" class="check-list">
+                <div class="empty-state" style="padding:16px;">点击「执行实时检测」探测数据库、BSC RPC、WebSocket 与 Telegram API 状态</div>
+              </div>
+              <div class="divider"></div>
+              <span class="control-label">HTTP RPC 节点池</span>
+              <div id="rpc-nodes-list" class="check-list"></div>
+            </div>
+          </section>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <!-- Admin Token Modal -->
+  <div id="auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="modal-dialog">
+      <h3 id="auth-modal-title" class="modal-title">解锁网页控制权限</h3>
+      <p id="auth-modal-desc" class="modal-desc">请输入你在 Railway 环境变量中设置的 <code class="mono">WEB_ADMIN_TOKEN</code>，验证后即可暂停/恢复提醒、修改阈值、增删代币及发送测试通知。</p>
+      <input id="input-admin-token" class="input mono" type="password" placeholder="输入 WEB_ADMIN_TOKEN" autocomplete="current-password" />
+      <div class="modal-footer">
+        <button id="btn-modal-cancel" class="btn" type="button">取消</button>
+        <button id="btn-modal-submit" class="btn btn-primary" type="button">验证并解锁</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

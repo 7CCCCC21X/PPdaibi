@@ -93,6 +93,7 @@ fn test_config(
         max_retry_attempts: 4,
         retry_on_ambiguous_send: true,
         known_dex_pools: HashSet::new(),
+        web_admin_token: Some("secret_web_pass".to_string()),
     })
 }
 
@@ -857,7 +858,7 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         db.clone(),
         Arc::clone(&tg),
         Arc::clone(&http_pool),
-        enrichment,
+        Arc::clone(&enrichment),
         Arc::clone(&monitor_state),
         Arc::clone(&rpc_state),
         Instant::now(),
@@ -985,12 +986,14 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     assert!(check_txt.contains("@bsc_monitor_bot"));
     assert!(check_txt.contains("Webhook: 无冲突"));
 
-    // Verify HTTP /health, /ready, and /check endpoints
+    // Verify HTTP /health, /ready, /check, and Web Console UI + Control APIs
     let health_app = build_health_router(HealthState {
-        db,
+        cfg: Arc::clone(&cfg),
+        db: db.clone(),
         http_pool,
+        enrichment,
         rpc_state,
-        monitor_state,
+        monitor_state: Arc::clone(&monitor_state),
         tg,
         started_at: Instant::now(),
     });
@@ -1000,17 +1003,21 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         let _ = axum::serve(listener, health_app).await;
     });
 
-    let resp = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Health & readiness endpoints
+    let resp = client.get(format!("{base}/health")).send().await.unwrap();
     assert_eq!(resp.status(), 200);
     let json_body: Value = resp.json().await.unwrap();
     assert_eq!(json_body["chain_id"], 56);
     assert_eq!(json_body["db_ok"], true);
     assert_eq!(json_body["monitored_tokens"], 1);
 
-    let ready = reqwest::get(format!("http://{addr}/ready")).await.unwrap();
+    let ready = client.get(format!("{base}/ready")).send().await.unwrap();
     assert_eq!(ready.status(), 200);
 
-    let check_resp = reqwest::get(format!("http://{addr}/check")).await.unwrap();
+    let check_resp = client.get(format!("{base}/check")).send().await.unwrap();
     assert_eq!(check_resp.status(), 200);
     let check_json: Value = check_resp.json().await.unwrap();
     assert_eq!(check_json["overall_status"], "healthy");
@@ -1018,6 +1025,137 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     assert_eq!(check_json["rpc_ok"], true);
     assert_eq!(check_json["telegram_ok"], true);
     assert_eq!(check_json["telegram_bot_username"], "bsc_monitor_bot");
+
+    // 2. Web Console HTML/CSS/JS assets
+    let index_resp = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(index_resp.status(), 200);
+    let index_html = index_resp.text().await.unwrap();
+    assert!(index_html.contains("BSC 代币转账监控控制台"));
+
+    let css_resp = client
+        .get(format!("{base}/assets/style.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(css_resp.status(), 200);
+    let js_resp = client
+        .get(format!("{base}/assets/app.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js_resp.status(), 200);
+
+    // 3. Web read APIs
+    let ov: Value = client
+        .get(format!("{base}/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov["chain_id"], 56);
+    assert_eq!(ov["auth_configured"], true);
+
+    let toks: Value = client
+        .get(format!("{base}/api/tokens"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!toks.as_array().unwrap().is_empty());
+
+    let txs = client
+        .get(format!("{base}/api/transfers?limit=20"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(txs.status(), 200);
+
+    // 4. Unauthenticated / wrong-token control calls MUST be rejected (401)
+    let unauth_pause = client
+        .post(format!("{base}/api/control/pause"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_pause.status(), 401);
+    assert!(!monitor_state.is_paused());
+
+    let bad_tok = client
+        .post(format!("{base}/api/auth/verify"))
+        .header("X-Admin-Token", "wrong_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), 401);
+
+    // 5. Authorized web control operations succeed and live-update DB + WS subscription
+    let ok_auth = client
+        .post(format!("{base}/api/auth/verify"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_auth.status(), 200);
+
+    let web_pause = client
+        .post(format!("{base}/api/control/pause"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_pause.status(), 200);
+    assert!(monitor_state.is_paused());
+    assert!(db.is_paused().await.unwrap());
+
+    let web_resume = client
+        .post(format!("{base}/api/control/resume"))
+        .header("Authorization", "Bearer secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_resume.status(), 200);
+    assert!(!monitor_state.is_paused());
+
+    let web_min = client
+        .post(format!("{base}/api/control/min"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "amount": "2500.5" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_min.status(), 200);
+    assert_eq!(monitor_state.min_transfer_amount(), "2500.5");
+
+    let web_add = client
+        .post(format!("{base}/api/control/tokens"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "address": format!("{TOKEN2_ADDR:#x}") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_add.status(), 200);
+    assert_eq!(tokens_rx.borrow().len(), 2);
+
+    let web_del = client
+        .delete(format!("{base}/api/control/tokens/{TOKEN2_ADDR:#x}"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_del.status(), 200);
+    assert_eq!(tokens_rx.borrow().len(), 1);
+
+    let web_test = client
+        .post(format!("{base}/api/control/test"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_test.status(), 200);
+
     srv.abort();
 }
 

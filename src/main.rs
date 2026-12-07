@@ -215,8 +215,10 @@ async fn main() -> Result<()> {
     // Healthcheck HTTP server
     {
         let health_state = HealthState {
+            cfg: Arc::clone(&cfg),
             db: db.clone(),
             http_pool: Arc::clone(&http_pool),
+            enrichment: Arc::clone(&enrichment),
             rpc_state: Arc::clone(&rpc_state),
             monitor_state: Arc::clone(&monitor_state),
             tg: Arc::clone(&tg_client),

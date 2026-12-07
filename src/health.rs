@@ -1,4 +1,6 @@
+use crate::config::Config;
 use crate::db::Database;
+use crate::enrich::EnrichmentService;
 use crate::monitor::MonitorState;
 use crate::rpc::http::HttpRpcPool;
 use crate::rpc::RpcRuntimeState;
@@ -18,8 +20,10 @@ use tracing::{error, info};
 
 #[derive(Clone)]
 pub struct HealthState {
+    pub cfg: Arc<Config>,
     pub db: Database,
     pub http_pool: Arc<HttpRpcPool>,
+    pub enrichment: Arc<EnrichmentService>,
     pub rpc_state: Arc<RpcRuntimeState>,
     pub monitor_state: Arc<MonitorState>,
     pub tg: Arc<TelegramClient>,
@@ -315,6 +319,7 @@ pub fn build_health_router(state: HealthState) -> Router {
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
         .route("/check", get(check_handler))
+        .merge(crate::web::build_web_routes())
         .with_state(state)
 }
 

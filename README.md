@@ -116,7 +116,8 @@
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `PORT` | `8080` | 健康检查 HTTP 端口（Railway 会自动注入） |
+| `PORT` | `8080` | Web 控制台与健康检查 HTTP 端口（Railway 会自动注入） |
+| `WEB_ADMIN_TOKEN` | 空（只读） | 网页控制台控制密码；设置后可在网页上暂停/恢复通知、改阈值、增删代币与发送测试提醒；不设置时网页仅允许查看 |
 | `WHALE_THRESHOLD_USD` | `10000` | 大额转账 USD 预警阈值（`0` 表示关闭） |
 | `WHALE_THRESHOLD_AMOUNT` | 空 | 大额转账代币数量阈值（在无价格行情时也能触发大额标识） |
 | `IGNORE_ZERO_VALUE_TRANSFERS` | `true` | 忽略数量为 `0` 的空转 Transfer 日志 |
