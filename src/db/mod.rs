@@ -421,6 +421,24 @@ impl Database {
         }
     }
 
+    pub async fn get_dead_letter_notifications(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<NotificationRecord>> {
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::get_dead_letter_notifications(p, limit).await,
+            DbBackend::Sqlite(p) => sqlite::get_dead_letter_notifications(p, limit).await,
+        }
+    }
+
+    pub async fn retry_dead_letter_notifications(&self) -> Result<u64> {
+        let now = Utc::now().timestamp();
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::retry_dead_letter_notifications(p, now).await,
+            DbBackend::Sqlite(p) => sqlite::retry_dead_letter_notifications(p, now).await,
+        }
+    }
+
     pub async fn prune_old_sent_notifications(&self, older_than_secs: i64) -> Result<u64> {
         match &self.backend {
             DbBackend::Postgres(p) => {

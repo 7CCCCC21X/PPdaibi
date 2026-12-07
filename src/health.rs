@@ -15,7 +15,7 @@ use serde::Serialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tracing::{error, info};
 
 #[derive(Clone)]
@@ -27,6 +27,7 @@ pub struct HealthState {
     pub rpc_state: Arc<RpcRuntimeState>,
     pub monitor_state: Arc<MonitorState>,
     pub tg: Arc<TelegramClient>,
+    pub wake_dispatcher: Arc<Notify>,
     pub started_at: Instant,
 }
 

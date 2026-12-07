@@ -30,6 +30,7 @@ pub fn build_web_routes() -> Router<HealthState> {
         .route("/api/tokens", get(api_tokens))
         .route("/api/transfers", get(api_transfers))
         .route("/api/check", get(api_check))
+        .route("/api/queue/failed", get(api_queue_failed))
         .route("/api/auth/verify", post(api_auth_verify))
         .route("/api/control/pause", post(api_control_pause))
         .route("/api/control/resume", post(api_control_resume))
@@ -40,6 +41,7 @@ pub fn build_web_routes() -> Router<HealthState> {
             delete(api_control_remove_token),
         )
         .route("/api/control/test", post(api_control_send_test))
+        .route("/api/control/queue/retry", post(api_control_retry_dead))
 }
 
 async fn serve_index() -> Html<&'static str> {
@@ -600,4 +602,59 @@ async fn api_control_send_test(
             })),
         )),
     }
+}
+
+#[derive(Serialize)]
+struct DeadLetterView {
+    id: i64,
+    dedupe_key: String,
+    attempt_count: i32,
+    ambiguous_count: i32,
+    last_error: Option<String>,
+    updated_at_beijing: String,
+}
+
+async fn api_queue_failed(
+    State(st): State<HealthState>,
+) -> Result<Json<Vec<DeadLetterView>>, (StatusCode, Json<Value>)> {
+    let rows = st.db.get_dead_letter_notifications(20).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("读取死信队列失败: {e}") })),
+        )
+    })?;
+
+    let views = rows
+        .into_iter()
+        .map(|r| DeadLetterView {
+            id: r.id,
+            dedupe_key: r.dedupe_key,
+            attempt_count: r.attempt_count,
+            ambiguous_count: r.ambiguous_count,
+            last_error: r.last_error,
+            updated_at_beijing: format_beijing_time(r.updated_at),
+        })
+        .collect();
+    Ok(Json(views))
+}
+
+async fn api_control_retry_dead(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    let count = st.db.retry_dead_letter_notifications().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("重发死信队列失败: {e}") })),
+        )
+    })?;
+    if count > 0 {
+        st.wake_dispatcher.notify_one();
+    }
+    info!(
+        retried = count,
+        "Re-queued dead-letter notifications via Web Console"
+    );
+    Ok(Json(json!({ "ok": true, "retried": count })))
 }

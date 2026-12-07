@@ -222,6 +222,7 @@ async fn main() -> Result<()> {
             rpc_state: Arc::clone(&rpc_state),
             monitor_state: Arc::clone(&monitor_state),
             tg: Arc::clone(&tg_client),
+            wake_dispatcher: Arc::clone(&wake_dispatcher),
             started_at,
         };
         let port = cfg.port;

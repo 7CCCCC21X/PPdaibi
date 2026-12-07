@@ -649,6 +649,42 @@ pub async fn get_queue_counts(pool: &SqlitePool) -> Result<QueueCounts> {
     Ok(counts)
 }
 
+pub async fn get_dead_letter_notifications(
+    pool: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<NotificationRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT * FROM notification_queue
+        WHERE status = 'dead_letter'
+        ORDER BY updated_at DESC, id DESC
+        LIMIT ?1
+        "#,
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(map_notification_row).collect())
+}
+
+pub async fn retry_dead_letter_notifications(pool: &SqlitePool, now: i64) -> Result<u64> {
+    let res = sqlx::query(
+        r#"
+        UPDATE notification_queue
+        SET status = 'pending',
+            attempt_count = 0,
+            next_attempt_at = ?1,
+            lease_until = NULL,
+            updated_at = ?1
+        WHERE status = 'dead_letter'
+        "#,
+    )
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 pub async fn prune_old_sent_notifications(pool: &SqlitePool, older_than: i64) -> Result<u64> {
     let res =
         sqlx::query("DELETE FROM notification_queue WHERE status = 'sent' AND updated_at < ?1")

@@ -995,6 +995,7 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         rpc_state,
         monitor_state: Arc::clone(&monitor_state),
         tg,
+        wake_dispatcher: Arc::new(Notify::new()),
         started_at: Instant::now(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1155,6 +1156,46 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .await
         .unwrap();
     assert_eq!(web_test.status(), 200);
+
+    // 6. Verify dead-letter viewer and 1-click retry
+    db.enqueue_notification("dead_key_1", "-100999", "dead msg", 0)
+        .await
+        .unwrap();
+    let claimed = db
+        .claim_next_notification(Utc::now().timestamp() + 10, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    db.mark_notification_dead_letter(claimed.id, "HTTP 400: chat not found")
+        .await
+        .unwrap();
+
+    let dead_list: Value = client
+        .get(format!("{base}/api/queue/failed"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dead_list.as_array().unwrap().len(), 1);
+    assert!(dead_list[0]["last_error"]
+        .as_str()
+        .unwrap()
+        .contains("chat not found"));
+
+    let retry_res: Value = client
+        .post(format!("{base}/api/control/queue/retry"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retry_res["retried"], 1);
+    assert_eq!(db.get_queue_counts().await.unwrap().dead_letter, 0);
+    assert_eq!(db.get_queue_counts().await.unwrap().pending, 1);
 
     srv.abort();
 }
