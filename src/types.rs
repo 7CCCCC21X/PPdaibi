@@ -84,29 +84,42 @@ pub fn decode_hex_bytes(hex_str: &str) -> Result<Vec<u8>> {
 }
 
 /// Parse a `0x`-prefixed hex quantity into `u64`.
+/// Rejects empty `"0x"` (valid Ethereum JSON-RPC zero is `"0x0"`).
 pub fn parse_hex_u64(hex_str: &str) -> Result<u64> {
-    let stripped = hex_str
-        .trim()
+    let trimmed = hex_str.trim();
+    let stripped = trimmed
         .strip_prefix("0x")
-        .or_else(|| hex_str.trim().strip_prefix("0X"))
-        .unwrap_or(hex_str.trim());
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
     if stripped.is_empty() {
-        return Ok(0);
+        bail!("empty hex u64: {hex_str}");
     }
     u64::from_str_radix(stripped, 16).with_context(|| format!("invalid hex u64: {hex_str}"))
 }
 
 /// Parse a `0x`-prefixed hex quantity into `U256`.
+/// Rejects empty `"0x"` (valid Ethereum JSON-RPC zero is `"0x0"`).
 pub fn parse_hex_u256(hex_str: &str) -> Result<U256> {
-    let stripped = hex_str
-        .trim()
+    let trimmed = hex_str.trim();
+    let stripped = trimmed
         .strip_prefix("0x")
-        .or_else(|| hex_str.trim().strip_prefix("0X"))
-        .unwrap_or(hex_str.trim());
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
     if stripped.is_empty() {
-        return Ok(U256::ZERO);
+        bail!("empty hex U256: {hex_str}");
     }
     U256::from_str_radix(stripped, 16).with_context(|| format!("invalid hex U256: {hex_str}"))
+}
+
+fn sanitize_erc20_text(raw: &str, max_chars: usize) -> String {
+    raw.trim_matches('\0')
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
 }
 
 /// Decode ABI-encoded `string` OR legacy `bytes32` return value from ERC-20 `name()` / `symbol()`.
@@ -122,11 +135,8 @@ pub fn decode_abi_string(hex_str: &str) -> Result<String> {
         if offset == U256::from(32u64) {
             let len_u256 = U256::from_be_slice(&bytes[32..64]);
             if let Ok(len) = usize::try_from(len_u256) {
-                if 64 + len <= bytes.len() {
-                    let s = String::from_utf8_lossy(&bytes[64..64 + len])
-                        .trim_matches('\0')
-                        .trim()
-                        .to_string();
+                if let Some(slice) = bytes.get(64..).and_then(|rest| rest.get(..len)) {
+                    let s = sanitize_erc20_text(&String::from_utf8_lossy(slice), 128);
                     if !s.is_empty() {
                         return Ok(s);
                     }
@@ -138,7 +148,7 @@ pub fn decode_abi_string(hex_str: &str) -> Result<String> {
     // Fallback for legacy bytes32 tokens (e.g., MKR-style)
     if bytes.len() == 32 {
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(32);
-        let s = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
+        let s = sanitize_erc20_text(&String::from_utf8_lossy(&bytes[..end]), 128);
         if !s.is_empty() {
             return Ok(s);
         }
@@ -148,9 +158,14 @@ pub fn decode_abi_string(hex_str: &str) -> Result<String> {
 }
 
 /// Decode ABI-encoded `uint8` (`decimals()`).
+/// Rejects empty `"0x"` responses and values exceeding 77 (U256 base-10 scale limit).
 pub fn decode_abi_u8(hex_str: &str) -> Result<u8> {
-    let val = parse_hex_u256(hex_str)?;
-    u8::try_from(val).map_err(|_| anyhow!("decimals value {val} exceeds u8"))
+    let val = decode_abi_u256(hex_str)?;
+    let dec = u8::try_from(val).map_err(|_| anyhow!("decimals value {val} exceeds u8"))?;
+    if dec > 77 {
+        bail!("decimals value {dec} exceeds maximum supported 77");
+    }
+    Ok(dec)
 }
 
 /// Decode ABI-encoded `uint256` (`balanceOf()`).

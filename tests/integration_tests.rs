@@ -97,6 +97,7 @@ fn test_config(
         web_admin_token: Some("secret_web_pass".to_string()),
         whale_chat_id: None,
         daily_report_hours: Vec::new(),
+        event_retention_days: 90,
     })
 }
 
@@ -154,6 +155,7 @@ async fn test_end_to_end_ws_capture_dedup_and_concurrent_burst() {
             {
                 "chainId": "bsc",
                 "pairAddress": "0x3333333333333333333333333333333333333333",
+                "baseToken": { "address": format!("{TOKEN_ADDR:#x}") },
                 "priceUsd": "0.02",
                 "liquidity": { "usd": 250000.0 }
             }
@@ -1641,6 +1643,7 @@ async fn test_address_rules_whale_routing_type_filter_summary_and_digest() {
             "pairs": [{
                 "chainId": "bsc",
                 "pairAddress": "0x9999999999999999999999999999999999999999",
+                "baseToken": { "address": format!("{TOKEN_ADDR:#x}") },
                 "priceUsd": "2.00",
                 "liquidity": { "usd": 100000.0 }
             }]
@@ -1918,6 +1921,7 @@ async fn test_server_side_transfer_filtering_delivery_status_and_per_token_summa
             {
                 "chainId": "bsc",
                 "pairAddress": "0x3333333333333333333333333333333333333333",
+                "baseToken": { "address": format!("{TOKEN_ADDR:#x}") },
                 "priceUsd": "0.25",
                 "liquidity": { "usd": 500000.0 }
             }
@@ -2224,6 +2228,371 @@ async fn test_server_side_transfer_filtering_delivery_status_and_per_token_summa
     assert_eq!(pred["price_usd"], "0.25");
     assert!(pred["price_updated_at"].as_i64().unwrap() > 0);
     assert!(pred["price_age_secs"].as_i64().unwrap() >= 0);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_audit_fixes_hardening_and_regressions() {
+    use bsc_token_monitor::math::parse_decimal_threshold_ceil_u256;
+    use bsc_token_monitor::types::{decode_abi_string, decode_abi_u8};
+
+    // 1. ABI decoder wraparound safety & empty "0x" rejection
+    let huge_len_hex = format!("0x{:064x}{:064x}{}", 32u64, usize::MAX, "41".repeat(32));
+    assert!(decode_abi_string(&huge_len_hex).is_err());
+    assert!(decode_abi_u8("0x").is_err());
+    assert!(decode_abi_u8("0x00").is_ok());
+
+    // 2. Ceiling threshold parsing for low-decimal tokens (100.5 on 0-decimal => 101)
+    assert_eq!(
+        parse_decimal_threshold_ceil_u256("100.5", 0).unwrap(),
+        U256::from(101u64)
+    );
+    assert_eq!(
+        parse_decimal_threshold_ceil_u256("100.0", 0).unwrap(),
+        U256::from(100u64)
+    );
+
+    // 3. Spin up in-memory DB + web server + mocks to verify dead-letter chat_id rewrite,
+    //    silent backfill filtered_out=false, atomic whale validation, security headers,
+    //    per-IP auth rate limiting, and @OtherBot command ignoring.
+    let rpc_server = MockServer::start().await;
+    let dex_server = MockServer::start().await;
+    let tg_server = MockServer::start().await;
+
+    let captured_tg: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_tg_c = Arc::clone(&captured_tg);
+    Mock::given(method("POST"))
+        .and(path("/bottest_token/sendMessage"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            if let Some(txt) = body.get("text").and_then(|v| v.as_str()) {
+                captured_tg_c.lock().unwrap().push(txt.to_string());
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": { "message_id": 2002 }
+            }))
+        })
+        .mount(&tg_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .respond_with(|req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let handle = |item: &Value| -> Value {
+                let id = item.get("id").cloned().unwrap_or(json!(1));
+                let m = item.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let result = match m {
+                    "eth_blockNumber" => json!("0x100"),
+                    "eth_getCode" => {
+                        let target = item["params"][0].as_str().unwrap_or("");
+                        if target.eq_ignore_ascii_case(&format!("{TOKEN_ADDR:#x}")) {
+                            json!("0x60806040")
+                        } else {
+                            json!("0x")
+                        }
+                    }
+                    "eth_call" => {
+                        let data = item["params"][0]["data"].as_str().unwrap_or("");
+                        if data == "0x06fdde03" {
+                            json!(encode_abi_string_hex("Predict"))
+                        } else if data == "0x95d89b41" {
+                            json!(encode_abi_string_hex("PREDICT"))
+                        } else if data == "0x313ce567" {
+                            json!(encode_u256_hex(U256::from(18u64)))
+                        } else {
+                            json!(encode_u256_hex(parse_decimal_to_u256("100", 18).unwrap()))
+                        }
+                    }
+                    "eth_getTransactionReceipt" => json!({
+                        "transactionHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+                        "from": format!("{USER_FROM:#x}"),
+                        "to": format!("{TOKEN_ADDR:#x}"),
+                        "status": "0x1",
+                        "logs": []
+                    }),
+                    _ => json!(null),
+                };
+                json!({ "jsonrpc": "2.0", "id": id, "result": result })
+            };
+            if let Some(arr) = body.as_array() {
+                ResponseTemplate::new(200)
+                    .set_body_json(Value::Array(arr.iter().map(handle).collect()))
+            } else {
+                ResponseTemplate::new(200).set_body_json(handle(&body))
+            }
+        })
+        .mount(&rpc_server)
+        .await;
+
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let mut tok = test_token(TOKEN_ADDR, "PREDICT", "Predict", 18);
+    tok.min_transfer_amount = Some("50".to_string());
+    db.upsert_token(&tok).await.unwrap();
+
+    // Create a stale dead-letter notification targeting an OLD invalid chat_id (-6087199675)
+    db.enqueue_notification("transfer:0xdead1:0", "-6087199675", "<b>alert</b>", 0)
+        .await
+        .unwrap();
+    db.enqueue_notification("whale:0xdead2:0", "-6087199675", "<b>whale</b>", 8)
+        .await
+        .unwrap();
+    let now_s = Utc::now().timestamp();
+    let c1 = db
+        .claim_next_notification(now_s, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    db.mark_notification_dead_letter(c1.id, "HTTP 400: chat not found")
+        .await
+        .unwrap();
+    let c2 = db
+        .claim_next_notification(now_s, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    db.mark_notification_dead_letter(c2.id, "HTTP 400: chat not found")
+        .await
+        .unwrap();
+
+    let mut cfg_val = (*test_config(
+        vec![rpc_server.uri()],
+        vec![],
+        tg_server.uri(),
+        dex_server.uri(),
+        "sqlite::memory:".to_string(),
+    ))
+    .clone();
+    cfg_val.telegram_chat_id = "6087199675".to_string();
+    cfg_val.whale_chat_id = Some("-100888777666".to_string());
+    let cfg = Arc::new(cfg_val);
+
+    let http_pool = HttpRpcPool::new(cfg.bsc_http_rpc_urls.clone()).unwrap();
+    let price_service = PriceService::new(cfg.dexscreener_api_base_url.clone(), 60, HashSet::new());
+    let enrichment = EnrichmentService::new(Arc::clone(&http_pool), price_service, 800);
+    let (monitor_state, _rx) = MonitorState::with_config(
+        vec![tok.clone()],
+        vec![],
+        MonitorRuntimeConfig::from_config(&cfg, false, "0".to_string()),
+    );
+    let rpc_state = Arc::new(RpcRuntimeState::new(false));
+    let tg =
+        TelegramClient::new(cfg.telegram_api_base_url.clone(), "test_token".to_string()).unwrap();
+    let wake = Arc::new(Notify::new());
+    let reconcile = Arc::new(Notify::new());
+    let processor = EventProcessor::new(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&http_pool),
+        Arc::clone(&enrichment),
+        Arc::clone(&monitor_state),
+        Arc::clone(&rpc_state),
+        Arc::clone(&wake),
+        Arc::clone(&reconcile),
+    );
+
+    // 4. Silent backfill event that meets min threshold must have filtered_out == false
+    let silent_log = ParsedTransferLog {
+        token_address: TOKEN_ADDR,
+        from: USER_FROM,
+        to: USER_TO,
+        amount: parse_decimal_to_u256("100", 18).unwrap(),
+        tx_hash: B256::repeat_byte(0x22),
+        log_index: 0,
+        block_number: 256,
+        block_hash: B256::repeat_byte(0x33),
+        block_timestamp: Some(now_s as u64),
+        removed: false,
+        source: EventSource::HttpBackfill,
+        detected_at_ms: now_s * 1000,
+    };
+    assert!(processor.process_log_with_options(silent_log, true).await);
+    let recent = db.get_recent_transfers(5).await.unwrap();
+    assert_eq!(recent.len(), 1);
+    assert!(!recent[0].notified);
+    assert!(
+        !recent[0].filtered_out,
+        "silent backfill event meeting thresholds must NOT be marked filtered_out"
+    );
+
+    // 5. @OtherBot command is ignored cleanly without unauthorized spam
+    let (_stx, srx) = watch::channel(false);
+    let cmd = CommandHandler::new(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&tg),
+        Arc::clone(&http_pool),
+        Arc::clone(&enrichment),
+        Arc::clone(&processor),
+        Arc::clone(&monitor_state),
+        Arc::clone(&rpc_state),
+        Instant::now(),
+        srx,
+    );
+    cmd.set_bot_username(Some("ppdaibi_bot".to_string()));
+    cmd.handle_message(TgMessage {
+        message_id: 1,
+        from: Some(TgUser {
+            id: 999_999, // NOT admin
+            username: Some("stranger".to_string()),
+        }),
+        chat: TgChat { id: -10012345 },
+        text: Some("/start@other_unrelated_bot".to_string()),
+    })
+    .await;
+    assert!(
+        captured_tg.lock().unwrap().is_empty(),
+        "command addressed to @other_unrelated_bot must be ignored before admin check"
+    );
+
+    // 6. Start web router to test security headers, dead-letter chat_id rewrite, atomic whale,
+    //    token re-enable preserving min_transfer_amount, and per-IP auth rate limiting.
+    let app = build_health_router(HealthState {
+        cfg: Arc::clone(&cfg),
+        db: db.clone(),
+        http_pool: Arc::clone(&http_pool),
+        enrichment: Arc::clone(&enrichment),
+        processor: Arc::clone(&processor),
+        rpc_state: Arc::clone(&rpc_state),
+        monitor_state: Arc::clone(&monitor_state),
+        tg: Arc::clone(&tg),
+        wake_dispatcher: Arc::clone(&wake),
+        started_at: Instant::now(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 6a. Security headers present on HTML & API responses
+    let idx_resp = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(idx_resp.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        idx_resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        idx_resp.headers().get("referrer-policy").unwrap(),
+        "no-referrer"
+    );
+    assert!(idx_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("frame-ancestors 'none'"));
+
+    // 6b. Retry dead letters rewrites stale chat_id to current TELEGRAM_CHAT_ID / WHALE_CHAT_ID
+    let retry_resp = client
+        .post(format!("{base}/api/control/queue/retry"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry_resp.status(), reqwest::StatusCode::OK);
+    let retried_items = [
+        db.claim_next_notification(Utc::now().timestamp() + 5, 30)
+            .await
+            .unwrap()
+            .unwrap(),
+        db.claim_next_notification(Utc::now().timestamp() + 5, 30)
+            .await
+            .unwrap()
+            .unwrap(),
+    ];
+    let whale_item = retried_items
+        .iter()
+        .find(|i| i.dedupe_key.starts_with("whale:"))
+        .unwrap();
+    let main_item = retried_items
+        .iter()
+        .find(|i| i.dedupe_key.starts_with("transfer:"))
+        .unwrap();
+    assert_eq!(whale_item.chat_id, "-100888777666");
+    assert_eq!(main_item.chat_id, "6087199675");
+    assert!(whale_item.last_error.is_none());
+    assert!(main_item.last_error.is_none());
+
+    // 6c. Atomic validation on /api/control/whale: valid usd + invalid amount must NOT persist usd
+    let prev_usd = monitor_state.whale_threshold_usd();
+    let bad_whale = client
+        .post(format!("{base}/api/control/whale"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "usd": "5,000", "amount": "not_a_number" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_whale.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        monitor_state.whale_threshold_usd(),
+        prev_usd,
+        "partial write leaked on invalid whale amount"
+    );
+
+    // Comma-formatted USD succeeds cleanly
+    let ok_whale = client
+        .post(format!("{base}/api/control/whale"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "usd": "$5,000", "amount": "0" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_whale.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        monitor_state.whale_threshold_usd(),
+        Some(Decimal::from(5_000u64))
+    );
+
+    // 6d. Disabling then re-enabling token preserves its per-token min_transfer_amount ("50") in memory
+    let del_tok = client
+        .delete(format!("{base}/api/control/tokens/{TOKEN_ADDR:#x}"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_tok.status(), reqwest::StatusCode::OK);
+    let readd_tok = client
+        .post(format!("{base}/api/control/tokens"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "address": format!("{TOKEN_ADDR:#x}") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(readd_tok.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        monitor_state
+            .get_token(&TOKEN_ADDR)
+            .unwrap()
+            .min_transfer_amount
+            .as_deref(),
+        Some("50"),
+        "re-enabling token must preserve per-token min_transfer_amount in memory"
+    );
+
+    // 6e. Per-IP brute-force rate limit triggers HTTP 429 after 10 wrong attempts
+    for _ in 0..10 {
+        let r = client
+            .post(format!("{base}/api/auth/verify"))
+            .header("X-Forwarded-For", "203.0.113.77")
+            .header("X-Admin-Token", "wrong_pass")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let blocked = client
+        .post(format!("{base}/api/auth/verify"))
+        .header("X-Forwarded-For", "203.0.113.77")
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
 
     srv.abort();
 }

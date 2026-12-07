@@ -48,6 +48,8 @@ pub struct Config {
     pub whale_chat_id: Option<String>,
     /// Optional Beijing-time (UTC+8) hours (0-23) to send scheduled digest reports (`DAILY_REPORT_HOURS`, e.g. "09,21")
     pub daily_report_hours: Vec<u8>,
+    /// Days to retain historical `transfer_events` & old dead-letter rows (`EVENT_RETENTION_DAYS`, default 90; 0 disables pruning)
+    pub event_retention_days: u64,
 }
 
 /// Mask sensitive URL parts (userinfo, query string, long path tokens) for safe logging.
@@ -154,34 +156,62 @@ impl Config {
         let port = parse_u16(&get, "PORT", 8080)?;
 
         let telegram_api_base_url = get("TELEGRAM_API_BASE_URL")
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "https://api.telegram.org".to_string())
             .trim_end_matches('/')
             .to_string();
+        Url::parse(&telegram_api_base_url).context("invalid TELEGRAM_API_BASE_URL")?;
 
         let dexscreener_api_base_url = get("DEXSCREENER_API_BASE_URL")
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "https://api.dexscreener.com".to_string())
             .trim_end_matches('/')
             .to_string();
+        Url::parse(&dexscreener_api_base_url).context("invalid DEXSCREENER_API_BASE_URL")?;
 
         let whale_threshold_usd = match get("WHALE_THRESHOLD_USD") {
-            Some(v) if v.trim().is_empty() || v.trim() == "0" => None,
             Some(v) => {
-                let d = Decimal::from_str(v.trim()).context("invalid WHALE_THRESHOLD_USD")?;
-                if d.is_sign_negative() {
-                    bail!("WHALE_THRESHOLD_USD must be non-negative");
+                let cleaned: String = v
+                    .trim()
+                    .trim_start_matches('$')
+                    .chars()
+                    .filter(|&c| c != ',' && c != '_')
+                    .collect();
+                if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("off") {
+                    None
+                } else {
+                    let d = Decimal::from_str(&cleaned).context("invalid WHALE_THRESHOLD_USD")?;
+                    if d.is_sign_negative() {
+                        bail!("WHALE_THRESHOLD_USD must be non-negative");
+                    }
+                    if d.is_zero() {
+                        None
+                    } else {
+                        Some(d)
+                    }
                 }
-                Some(d)
             }
             None => Some(Decimal::from(10_000u64)),
         };
 
         let whale_threshold_amount = match get("WHALE_THRESHOLD_AMOUNT") {
-            Some(v) if !v.trim().is_empty() && v.trim() != "0" => {
-                Some(normalize_decimal_string(&v).context("invalid WHALE_THRESHOLD_AMOUNT")?)
+            Some(v) => {
+                let t = v.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("off") {
+                    None
+                } else {
+                    let norm =
+                        normalize_decimal_string(t).context("invalid WHALE_THRESHOLD_AMOUNT")?;
+                    if norm == "0" {
+                        None
+                    } else {
+                        Some(norm)
+                    }
+                }
             }
-            _ => None,
+            None => None,
         };
 
         let backfill_chunk_size = parse_u64(&get, "BACKFILL_CHUNK_SIZE", 200)?.max(1);
@@ -219,6 +249,8 @@ impl Config {
             _ => Vec::new(),
         };
 
+        let event_retention_days = parse_u64(&get, "EVENT_RETENTION_DAYS", 90)?;
+
         Ok(Self {
             telegram_bot_token,
             telegram_chat_id,
@@ -253,6 +285,7 @@ impl Config {
             web_admin_token,
             whale_chat_id,
             daily_report_hours,
+            event_retention_days,
         })
     }
 }

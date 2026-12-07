@@ -1,6 +1,6 @@
-use crate::health::{diagnose_telegram_chat_id, run_active_check, HealthState};
+use crate::health::{diagnose_telegram_chat_id, run_active_check, ActiveCheckReport, HealthState};
 use crate::math::{format_usd, normalize_decimal_string};
-use crate::monitor::MAX_MANUAL_BACKFILL_BLOCKS;
+use crate::monitor::{BACKFILL_IN_PROGRESS_ERR, MAX_MANUAL_BACKFILL_BLOCKS};
 use crate::telegram::formatter::{
     beijing_today_start_utc, format_beijing_time, format_test_preview_alert,
 };
@@ -8,24 +8,129 @@ use crate::telegram::TelegramSendOutcome;
 use crate::types::{
     address_checksum, address_key, format_daily_report_hours, format_notify_types_csv,
     parse_address, parse_daily_report_hours, parse_notify_types, AddressRule, PeriodSummary,
-    TransferQueryFilter, TransferType, ALL_TRANSFER_TYPES, BSC_CHAIN_ID,
+    StatsSummary, TransferQueryFilter, TransferType, ALL_TRANSFER_TYPES, BSC_CHAIN_ID,
 };
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse};
+use axum::extract::{Extension, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use futures_util::future::join_all;
+use moka::future::Cache;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Arc;
-use tracing::info;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 const APP_JS: &str = include_str!("../web/app.js");
+
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_MAX_FAILURES_PER_WINDOW: usize = 10;
+const AUTH_MAX_TRACKED_CLIENTS: usize = 2_048;
+
+/// Per-router caches and brute-force protection for the Web Console.
+pub struct WebRuntime {
+    auth_failures: Mutex<HashMap<String, Vec<Instant>>>,
+    overview_stats_cache: Cache<i64, StatsSummary>,
+    summary_cache: Cache<(u32, Option<String>), PeriodSummary>,
+    check_cache: Cache<(), ActiveCheckReport>,
+}
+
+impl Default for WebRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebRuntime {
+    pub fn new() -> Self {
+        Self {
+            auth_failures: Mutex::new(HashMap::new()),
+            overview_stats_cache: Cache::builder()
+                .max_capacity(4)
+                .time_to_live(Duration::from_secs(3))
+                .build(),
+            summary_cache: Cache::builder()
+                .max_capacity(64)
+                .time_to_live(Duration::from_secs(5))
+                .build(),
+            check_cache: Cache::builder()
+                .max_capacity(1)
+                .time_to_live(Duration::from_secs(8))
+                .build(),
+        }
+    }
+
+    pub fn invalidate_all(&self) {
+        self.overview_stats_cache.invalidate_all();
+        self.summary_cache.invalidate_all();
+        self.check_cache.invalidate_all();
+    }
+
+    fn is_auth_rate_limited(&self, client_key: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self.auth_failures.lock().unwrap();
+        if let Some(times) = map.get_mut(client_key) {
+            times.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
+            if times.is_empty() {
+                map.remove(client_key);
+                return false;
+            }
+            return times.len() >= AUTH_MAX_FAILURES_PER_WINDOW;
+        }
+        false
+    }
+
+    fn record_auth_failure(&self, client_key: &str) -> usize {
+        let now = Instant::now();
+        let mut map = self.auth_failures.lock().unwrap();
+        if map.len() >= AUTH_MAX_TRACKED_CLIENTS && !map.contains_key(client_key) {
+            map.retain(|_, times| {
+                times.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
+                !times.is_empty()
+            });
+            if map.len() >= AUTH_MAX_TRACKED_CLIENTS {
+                map.clear();
+            }
+        }
+        let entry = map.entry(client_key.to_string()).or_default();
+        entry.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
+        entry.push(now);
+        entry.len()
+    }
+
+    fn clear_auth_failures(&self, client_key: &str) {
+        self.auth_failures.lock().unwrap().remove(client_key);
+    }
+}
+
+/// Attach baseline security response headers (clickjacking, MIME sniffing, referrer leakage).
+pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    resp
+}
 
 pub fn build_web_routes() -> Router<HealthState> {
     Router::new()
@@ -89,15 +194,36 @@ async fn serve_js() -> impl IntoResponse {
     )
 }
 
+/// Constant-time comparison that avoids early return on length mismatch or byte mismatch.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let max_len = a.len().max(b.len());
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(std::hint::black_box(x ^ y));
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    std::hint::black_box(diff) == 0
+}
+
+fn extract_client_key(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return first.chars().take(64).collect();
+        }
     }
-    diff == 0
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let t = real_ip.trim();
+        if !t.is_empty() {
+            return t.chars().take(64).collect();
+        }
+    }
+    "direct".to_string()
 }
 
 fn extract_admin_token(headers: &HeaderMap) -> Option<String> {
@@ -127,6 +253,7 @@ fn extract_admin_token(headers: &HeaderMap) -> Option<String> {
 fn verify_admin(
     headers: &HeaderMap,
     configured_token: Option<&str>,
+    runtime: &WebRuntime,
 ) -> Result<(), (StatusCode, Json<Value>)> {
     let Some(expected) = configured_token else {
         return Err((
@@ -136,6 +263,16 @@ fn verify_admin(
             })),
         ));
     };
+
+    let client_key = extract_client_key(headers);
+    if runtime.is_auth_rate_limited(&client_key) {
+        warn!(client = %client_key, "Blocked rate-limited Web Console admin auth attempt");
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "密码错误次数过多，请 1 分钟后再试" })),
+        ));
+    }
+
     let Some(provided) = extract_admin_token(headers) else {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -143,11 +280,18 @@ fn verify_admin(
         ));
     };
     if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        let failures = runtime.record_auth_failure(&client_key);
+        warn!(
+            client = %client_key,
+            failures,
+            "Rejected invalid Web Console admin token"
+        );
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "WEB_ADMIN_TOKEN 验证失败，请核对密码" })),
         ));
     }
+    runtime.clear_auth_failures(&client_key);
     Ok(())
 }
 
@@ -160,15 +304,25 @@ struct HttpNodeView {
     last_error: Option<String>,
 }
 
-async fn api_overview(State(st): State<HealthState>) -> Json<Value> {
-    let db_ok = st.db.ping().await.is_ok();
-    let stats = if db_ok {
-        st.db
-            .get_stats_summary(beijing_today_start_utc())
+async fn api_overview(
+    State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
+) -> Json<Value> {
+    let today_start = beijing_today_start_utc();
+    let (db_ok, stats) = if let Some(cached) = rt.overview_stats_cache.get(&today_start).await {
+        (true, cached)
+    } else if st.db.ping().await.is_ok() {
+        let fresh = st
+            .db
+            .get_stats_summary(today_start)
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+        rt.overview_stats_cache
+            .insert(today_start, fresh.clone())
+            .await;
+        (true, fresh)
     } else {
-        Default::default()
+        (false, Default::default())
     };
     let snap = st.rpc_state.snapshot();
     let http_nodes: Vec<HttpNodeView> = st
@@ -284,31 +438,48 @@ async fn api_tokens(
         )
     })?;
 
+    let counts_by_token = st.db.count_events_by_token().await.unwrap_or_default();
     let now_secs = Utc::now().timestamp();
-    let mut out = Vec::with_capacity(tokens.len());
-    for t in tokens {
-        let (price_usd, price_updated_at) = if let Ok(addr) = t.parsed_address() {
-            let m = st.enrichment.get_market_data(addr).await;
-            (m.price_usd.map(|p| p.normalize().to_string()), m.fetched_at)
-        } else {
-            (None, None)
-        };
-        let price_age_secs = price_updated_at.map(|ts| now_secs.saturating_sub(ts));
-        let event_count = st.db.count_events_for_token(&t.address).await.unwrap_or(0);
-        out.push(TokenView {
-            address: t.address,
-            checksum_address: t.checksum_address,
-            name: t.name,
-            symbol: t.symbol,
-            decimals: t.decimals,
-            min_transfer_amount: t.min_transfer_amount,
-            enabled: t.enabled,
-            price_usd,
-            price_updated_at,
-            price_age_secs,
-            event_count,
-        });
-    }
+
+    let market_futs = tokens.iter().map(|t| {
+        let enrichment = Arc::clone(&st.enrichment);
+        let enabled = t.enabled;
+        let parsed = t.parsed_address().ok();
+        async move {
+            if !enabled {
+                return (None, None);
+            }
+            if let Some(addr) = parsed {
+                let m = enrichment.get_market_data(addr).await;
+                (m.price_usd.map(|p| p.normalize().to_string()), m.fetched_at)
+            } else {
+                (None, None)
+            }
+        }
+    });
+    let market_results = join_all(market_futs).await;
+
+    let out = tokens
+        .into_iter()
+        .zip(market_results)
+        .map(|(t, (price_usd, price_updated_at))| {
+            let price_age_secs = price_updated_at.map(|ts| now_secs.saturating_sub(ts).max(0));
+            let event_count = counts_by_token.get(&t.address).copied().unwrap_or(0);
+            TokenView {
+                address: t.address,
+                checksum_address: t.checksum_address,
+                name: t.name,
+                symbol: t.symbol,
+                decimals: t.decimals,
+                min_transfer_amount: t.min_transfer_amount,
+                enabled: t.enabled,
+                price_usd,
+                price_updated_at,
+                price_age_secs,
+                event_count,
+            }
+        })
+        .collect();
     Ok(Json(out))
 }
 
@@ -365,6 +536,10 @@ async fn api_transfers(
 ) -> Result<Json<Vec<TransferView>>, (StatusCode, Json<Value>)> {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let all_rules = st.monitor_state.all_address_rules();
+    let rule_by_lower: HashMap<String, &AddressRule> = all_rules
+        .iter()
+        .map(|r| (r.address.to_ascii_lowercase(), r))
+        .collect();
     let watched_addresses: Vec<String> = all_rules
         .iter()
         .filter(|r| r.is_watched)
@@ -375,16 +550,16 @@ async fn api_transfers(
         q.q.as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
+            .map(|s| s.chars().take(128).collect::<String>());
     let matched_label_addresses: Vec<String> = match &clean_query {
         Some(needle) => {
-            let needle_low = needle.to_ascii_lowercase();
+            let needle_low = needle.to_lowercase();
             all_rules
                 .iter()
                 .filter(|r| {
                     r.label
                         .as_deref()
-                        .is_some_and(|l| l.to_ascii_lowercase().contains(&needle_low))
+                        .is_some_and(|l| l.to_lowercase().contains(&needle_low))
                 })
                 .map(|r| r.address.clone())
                 .collect()
@@ -443,14 +618,14 @@ async fn api_transfers(
                 .as_deref()
                 .and_then(|s| Decimal::from_str(s).ok())
                 .map(format_usd);
-            let from_rule = parse_address(&r.from_address)
-                .ok()
-                .and_then(|a| st.monitor_state.get_address_rule(&a));
-            let to_rule = parse_address(&r.to_address)
-                .ok()
-                .and_then(|a| st.monitor_state.get_address_rule(&a));
-            let is_watched = from_rule.as_ref().is_some_and(|x| x.is_watched)
-                || to_rule.as_ref().is_some_and(|x| x.is_watched);
+            let from_rule = rule_by_lower
+                .get(&r.from_address.to_ascii_lowercase())
+                .copied();
+            let to_rule = rule_by_lower
+                .get(&r.to_address.to_ascii_lowercase())
+                .copied();
+            let is_watched =
+                from_rule.is_some_and(|x| x.is_watched) || to_rule.is_some_and(|x| x.is_watched);
 
             let key = format!("transfer:{}:{}", r.tx_hash, r.log_index);
             let (delivery_status, delivery_error) = match delivery_map.get(&key) {
@@ -471,8 +646,8 @@ async fn api_transfers(
                 token_symbol: r.token_symbol,
                 from_address: r.from_address,
                 to_address: r.to_address,
-                from_label: from_rule.and_then(|x| x.label),
-                to_label: to_rule.and_then(|x| x.label),
+                from_label: from_rule.and_then(|x| x.label.clone()),
+                to_label: to_rule.and_then(|x| x.label.clone()),
                 is_watched,
                 amount_formatted: r.amount_formatted,
                 usd_formatted,
@@ -493,17 +668,48 @@ async fn api_transfers(
     Ok(Json(views))
 }
 
-async fn api_check(State(st): State<HealthState>) -> impl IntoResponse {
-    let report = run_active_check(
-        &st.db,
-        &st.http_pool,
-        &st.rpc_state,
-        &st.monitor_state,
-        &st.tg,
-        &st.cfg.telegram_chat_id,
-        st.started_at,
-    )
-    .await;
+#[derive(Deserialize, Default)]
+struct CheckQuery {
+    #[serde(default)]
+    fresh: bool,
+}
+
+async fn api_check(
+    State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
+    Query(q): Query<CheckQuery>,
+) -> impl IntoResponse {
+    let report = if !q.fresh {
+        if let Some(cached) = rt.check_cache.get(&()).await {
+            cached
+        } else {
+            let fresh = run_active_check(
+                &st.db,
+                &st.http_pool,
+                &st.rpc_state,
+                &st.monitor_state,
+                &st.tg,
+                &st.cfg.telegram_chat_id,
+                st.started_at,
+            )
+            .await;
+            rt.check_cache.insert((), fresh.clone()).await;
+            fresh
+        }
+    } else {
+        let fresh = run_active_check(
+            &st.db,
+            &st.http_pool,
+            &st.rpc_state,
+            &st.monitor_state,
+            &st.tg,
+            &st.cfg.telegram_chat_id,
+            st.started_at,
+        )
+        .await;
+        rt.check_cache.insert((), fresh.clone()).await;
+        fresh
+    };
     let code = if report.overall_status == "unhealthy" {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
@@ -514,17 +720,19 @@ async fn api_check(State(st): State<HealthState>) -> impl IntoResponse {
 
 async fn api_auth_verify(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn api_control_pause(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     st.db.set_paused(true).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -532,15 +740,17 @@ async fn api_control_pause(
         )
     })?;
     st.monitor_state.set_paused(true);
+    rt.check_cache.invalidate_all();
     info!("Paused notifications via Web Console");
     Ok(Json(json!({ "ok": true, "paused": true })))
 }
 
 async fn api_control_resume(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     st.db.set_paused(false).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -548,6 +758,7 @@ async fn api_control_resume(
         )
     })?;
     st.monitor_state.set_paused(false);
+    rt.check_cache.invalidate_all();
     info!("Resumed notifications via Web Console");
     Ok(Json(json!({ "ok": true, "paused": false })))
 }
@@ -560,10 +771,11 @@ struct SetMinBody {
 
 async fn api_control_min(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
     Json(body): Json<SetMinBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     let normalized = normalize_decimal_string(&body.amount).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -603,6 +815,7 @@ async fn api_control_min(
         if let Ok(Some(updated)) = st.db.get_token(&key).await {
             st.monitor_state.upsert_token(updated);
         }
+        rt.check_cache.invalidate_all();
         info!(token = %key, min = %normalized, "Updated per-token min threshold via Web Console");
         return Ok(Json(json!({
             "ok": true,
@@ -621,6 +834,7 @@ async fn api_control_min(
             )
         })?;
     st.monitor_state.set_min_transfer_amount(normalized.clone());
+    rt.check_cache.invalidate_all();
     info!(min = %normalized, "Updated global min threshold via Web Console");
     Ok(Json(json!({
         "ok": true,
@@ -635,10 +849,11 @@ struct AddTokenBody {
 
 async fn api_control_add_token(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
     Json(body): Json<AddTokenBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     let addr = parse_address(&body.address).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
@@ -664,30 +879,42 @@ async fn api_control_add_token(
         )
     })?;
 
-    st.monitor_state.upsert_token(token.clone());
+    // Re-read persisted row so re-enabling a previously disabled token preserves per-token min_transfer_amount.
+    let stored_token = st
+        .db
+        .get_token(&token.address)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(token);
+
+    st.monitor_state.upsert_token(stored_token.clone());
+    rt.check_cache.invalidate_all();
 
     let ps = Arc::clone(st.enrichment.price_service());
     tokio::spawn(async move {
         let _ = ps.refresh_token(addr).await;
     });
 
-    info!(symbol = %token.symbol, address = %token.checksum_address, "Added monitored token via Web Console");
+    info!(symbol = %stored_token.symbol, address = %stored_token.checksum_address, "Added monitored token via Web Console");
     Ok(Json(json!({
         "ok": true,
-        "address": token.address,
-        "checksum_address": token.checksum_address,
-        "name": token.name,
-        "symbol": token.symbol,
-        "decimals": token.decimals
+        "address": stored_token.address,
+        "checksum_address": stored_token.checksum_address,
+        "name": stored_token.name,
+        "symbol": stored_token.symbol,
+        "decimals": stored_token.decimals,
+        "min_transfer_amount": stored_token.min_transfer_amount
     })))
 }
 
 async fn api_control_remove_token(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
     Path(raw_addr): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     let addr = parse_address(&raw_addr).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
@@ -709,6 +936,7 @@ async fn api_control_remove_token(
         ));
     }
     st.monitor_state.remove_token(addr);
+    rt.check_cache.invalidate_all();
     info!(address = %key, "Disabled monitored token via Web Console");
     Ok(Json(json!({ "ok": true, "address": key })))
 }
@@ -720,10 +948,11 @@ struct SendTestBody {
 
 async fn api_control_send_test(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
     body: Option<Json<SendTestBody>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     let target_chat_id = body
         .and_then(|Json(b)| b.chat_id)
         .map(|s| s.trim().to_string())
@@ -775,6 +1004,15 @@ async fn api_control_send_test(
     }
 }
 
+fn unescape_basic_html_entities(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 fn strip_html_preview(html: &str, max_chars: usize) -> String {
     let mut plain = String::with_capacity(html.len().min(max_chars * 2));
     let mut in_tag = false;
@@ -795,12 +1033,18 @@ fn strip_html_preview(html: &str, max_chars: usize) -> String {
                 prev_space = false;
             }
         }
-        if plain.chars().count() >= max_chars {
-            plain.push('…');
+        if plain.chars().count() >= max_chars + 24 {
             break;
         }
     }
-    plain.trim().to_string()
+    let decoded = unescape_basic_html_entities(plain.trim());
+    let mut chars = decoded.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
 }
 
 #[derive(Serialize)]
@@ -849,36 +1093,45 @@ async fn api_queue_failed(
 
 async fn api_control_retry_dead(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
-    let count = st.db.retry_dead_letter_notifications().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("重发死信队列失败: {e}") })),
-        )
-    })?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
+    let count = st
+        .db
+        .retry_dead_letter_notifications(&st.cfg.telegram_chat_id, st.cfg.whale_chat_id.as_deref())
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("重发死信队列失败: {e}") })),
+            )
+        })?;
     if count > 0 {
         st.wake_dispatcher.notify_one();
     }
+    rt.invalidate_all();
     info!(
         retried = count,
-        "Re-queued dead-letter notifications via Web Console"
+        target_chat_id = %st.cfg.telegram_chat_id,
+        "Re-queued dead-letter notifications via Web Console with current target Chat ID"
     );
     Ok(Json(json!({ "ok": true, "retried": count })))
 }
 
 async fn api_control_clear_dead(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     let deleted = st.db.clear_dead_letter_notifications().await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("清空死信队列失败: {e}") })),
         )
     })?;
+    rt.invalidate_all();
     info!(deleted, "Cleared dead-letter notifications via Web Console");
     Ok(Json(json!({ "ok": true, "deleted": deleted })))
 }
@@ -891,16 +1144,22 @@ struct SummaryQuery {
 
 async fn api_summary(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     Query(q): Query<SummaryQuery>,
 ) -> Result<Json<PeriodSummary>, (StatusCode, Json<Value>)> {
     let hours = q.hours.unwrap_or(24).clamp(1, 168);
-    let labels = st.monitor_state.label_map_lowercase();
     let tok_addr = q
         .token
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
+    let cache_key = (hours, tok_addr.clone());
+    if let Some(cached) = rt.summary_cache.get(&cache_key).await {
+        return Ok(Json(cached));
+    }
+
+    let labels = st.monitor_state.label_map_lowercase();
     let tok_sym = match &tok_addr {
         Some(a) => st.db.get_token(a).await.ok().flatten().map(|t| t.symbol),
         None => None,
@@ -915,6 +1174,7 @@ async fn api_summary(
                 Json(json!({ "error": format!("计算资金汇总失败: {e}") })),
             )
         })?;
+    rt.summary_cache.insert(cache_key, summary.clone()).await;
     Ok(Json(summary))
 }
 
@@ -934,10 +1194,11 @@ struct UpsertAddressBody {
 
 async fn api_control_upsert_address(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
     Json(body): Json<UpsertAddressBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     let addr = parse_address(&body.address).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
@@ -961,6 +1222,7 @@ async fn api_control_upsert_address(
             )
         })?;
         st.monitor_state.remove_address_rule(&addr);
+        rt.summary_cache.invalidate_all();
         return Ok(Json(json!({ "ok": true, "deleted": true, "address": key })));
     }
 
@@ -979,6 +1241,7 @@ async fn api_control_upsert_address(
         )
     })?;
     st.monitor_state.upsert_address_rule(rule.clone());
+    rt.summary_cache.invalidate_all();
     info!(
         address = %rule.checksum_address,
         watched = rule.is_watched,
@@ -990,10 +1253,11 @@ async fn api_control_upsert_address(
 
 async fn api_control_delete_address(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
     Path(raw_addr): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     let addr = parse_address(&raw_addr).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
@@ -1008,6 +1272,7 @@ async fn api_control_delete_address(
         )
     })?;
     st.monitor_state.remove_address_rule(&addr);
+    rt.summary_cache.invalidate_all();
     info!(address = %key, deleted, "Deleted address rule via Web Console");
     Ok(Json(json!({ "ok": true, "deleted": deleted })))
 }
@@ -1020,10 +1285,11 @@ struct SetWhaleBody {
 
 async fn api_control_whale(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
     Json(body): Json<SetWhaleBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     if body.usd.is_none() && body.amount.is_none() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1031,30 +1297,68 @@ async fn api_control_whale(
         ));
     }
 
-    if let Some(raw_usd) = body.usd {
-        let trimmed = raw_usd.trim().trim_start_matches('$');
-        let new_usd = if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off")
-        {
-            None
-        } else {
-            let d = Decimal::from_str(trimmed).map_err(|_| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "大额 USD 阈值格式无效" })),
-                )
-            })?;
-            if d.is_sign_negative() {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "大额 USD 阈值不能为负数" })),
-                ));
-            }
-            if d == Decimal::ZERO {
+    // Validate BOTH fields upfront before persisting either so a malformed second field never leaves partial writes.
+    let parsed_usd: Option<Option<Decimal>> = match body.usd {
+        Some(raw_usd) => {
+            let cleaned: String = raw_usd
+                .trim()
+                .trim_start_matches('$')
+                .chars()
+                .filter(|&c| c != ',' && c != '_')
+                .collect();
+            let trimmed = cleaned.as_str();
+            let val = if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off")
+            {
                 None
             } else {
-                Some(d)
-            }
-        };
+                let d = Decimal::from_str(trimmed).map_err(|_| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "大额 USD 阈值格式无效" })),
+                    )
+                })?;
+                if d.is_sign_negative() {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "大额 USD 阈值不能为负数" })),
+                    ));
+                }
+                if d == Decimal::ZERO {
+                    None
+                } else {
+                    Some(d)
+                }
+            };
+            Some(val)
+        }
+        None => None,
+    };
+
+    let parsed_amount: Option<Option<String>> = match body.amount {
+        Some(raw_amt) => {
+            let trimmed = raw_amt.trim();
+            let val = if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off")
+            {
+                None
+            } else {
+                let norm = normalize_decimal_string(trimmed).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": format!("大额数量阈值格式无效: {e}") })),
+                    )
+                })?;
+                if norm == "0" {
+                    None
+                } else {
+                    Some(norm)
+                }
+            };
+            Some(val)
+        }
+        None => None,
+    };
+
+    if let Some(new_usd) = parsed_usd {
         st.db.set_whale_threshold_usd(new_usd).await.map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1064,24 +1368,7 @@ async fn api_control_whale(
         st.monitor_state.set_whale_threshold_usd(new_usd);
     }
 
-    if let Some(raw_amt) = body.amount {
-        let trimmed = raw_amt.trim();
-        let new_amt = if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off")
-        {
-            None
-        } else {
-            let norm = normalize_decimal_string(trimmed).map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("大额数量阈值格式无效: {e}") })),
-                )
-            })?;
-            if norm == "0" {
-                None
-            } else {
-                Some(norm)
-            }
-        };
+    if let Some(new_amt) = parsed_amount {
         st.db
             .set_whale_threshold_amount(new_amt.as_deref())
             .await
@@ -1109,10 +1396,11 @@ struct SetTypesBody {
 
 async fn api_control_types(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
     Json(body): Json<SetTypesBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     if body.types.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1150,10 +1438,11 @@ struct SetReportBody {
 
 async fn api_control_report(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
     Json(body): Json<SetReportBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     let parsed = parse_daily_report_hours(&body.hours).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -1182,10 +1471,11 @@ struct BackfillBody {
 
 async fn api_control_backfill(
     State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
     headers: HeaderMap,
     Json(body): Json<BackfillBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
     let blocks = body.blocks.unwrap_or(500);
     if blocks == 0 || blocks > MAX_MANUAL_BACKFILL_BLOCKS {
         return Err((
@@ -1218,11 +1508,19 @@ async fn api_control_backfill(
         .backfill_blocks(&targets, blocks, body.notify)
         .await
         .map_err(|e| {
+            let msg = e.to_string();
+            let code = if msg.contains(BACKFILL_IN_PROGRESS_ERR) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
             (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("历史回溯失败: {e}") })),
+                code,
+                Json(json!({ "error": format!("历史回溯失败: {msg}") })),
             )
         })?;
+
+    rt.invalidate_all();
 
     Ok(Json(json!({
         "ok": true,

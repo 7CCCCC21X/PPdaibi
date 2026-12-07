@@ -12,7 +12,9 @@ use crate::telegram::formatter::{
     format_recent_transfers, format_stats_message, format_status_message,
     format_test_preview_alert, format_token_list, format_tokens_info, short_addr,
 };
-use crate::telegram::{TelegramClient, TelegramSendOutcome, TgCallbackQuery, TgMessage};
+use crate::telegram::{
+    GetUpdatesError, TelegramClient, TelegramSendOutcome, TgCallbackQuery, TgMessage,
+};
 use crate::types::{
     address_checksum, address_key, format_daily_report_hours, format_notify_types_csv,
     parse_address, parse_daily_report_hours, parse_notify_types, AddressRule,
@@ -20,13 +22,15 @@ use crate::types::{
 use chrono::Utc;
 use moka::future::Cache;
 use rust_decimal::Decimal;
+use serde_json::Value;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tracing::{debug, info, warn};
 
 const POLL_TIMEOUT_SECS: u64 = 25;
+const MAX_CONCURRENT_COMMANDS: usize = 4;
 
 pub struct CommandHandler {
     cfg: Arc<Config>,
@@ -39,6 +43,7 @@ pub struct CommandHandler {
     rpc_state: Arc<RpcRuntimeState>,
     started_at: Instant,
     unauth_reply_cache: Cache<i64, ()>,
+    bot_username: RwLock<Option<String>>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -71,38 +76,88 @@ impl CommandHandler {
             rpc_state,
             started_at,
             unauth_reply_cache,
+            bot_username: RwLock::new(None),
             shutdown_rx,
         }
     }
 
-    pub async fn run(mut self) {
+    /// Explicitly configure the bot username (useful for tests and group `@Bot` filtering).
+    pub fn set_bot_username(&self, username: Option<String>) {
+        *self.bot_username.write().unwrap() = username.map(|u| u.trim().to_ascii_lowercase());
+    }
+
+    pub async fn run(self) {
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        let handler = Arc::new(self);
+
+        // Cache own bot username so group commands targeted at `@OtherBot` are ignored cleanly.
+        match handler.tg.get_me().await {
+            Ok(me) => {
+                if let Some(uname) = me.username.as_deref().filter(|s| !s.trim().is_empty()) {
+                    handler.set_bot_username(Some(uname.to_string()));
+                    info!(bot_username = %uname, "Cached Telegram bot username");
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "Failed querying Telegram getMe on startup (continuing)");
+            }
+        }
+
         // Ensure no stale webhook blocks long-polling getUpdates
-        if let Err(e) = self.tg.delete_webhook().await {
+        if let Err(e) = handler.tg.delete_webhook().await {
             warn!(error = %e, "Failed clearing stale Telegram webhook on startup (continuing)");
         }
-        if let Err(e) = self.tg.set_my_commands().await {
+        if let Err(e) = handler.tg.set_my_commands().await {
             warn!(error = %e, "Failed registering bot command menu with Telegram (continuing)");
         }
 
-        let mut offset = self.db.get_telegram_update_offset().await.unwrap_or(0);
+        let mut offset = handler.db.get_telegram_update_offset().await.unwrap_or(0);
+        let cmd_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_COMMANDS));
+        let mut consecutive_poll_errors: u32 = 0;
         info!(offset, "Telegram command polling loop started");
 
         loop {
-            if *self.shutdown_rx.borrow() {
+            if *shutdown_rx.borrow() {
                 info!("Telegram command handler shutting down");
                 break;
             }
 
             let updates = tokio::select! {
-                res = self.tg.get_updates(offset, POLL_TIMEOUT_SECS) => {
+                res = handler.tg.get_updates(offset, POLL_TIMEOUT_SECS) => {
                     match res {
-                        Ok(u) => u,
-                        Err(e) => {
-                            warn!(error = %e, "Telegram getUpdates failed; retrying in 3s");
+                        Ok(u) => {
+                            consecutive_poll_errors = 0;
+                            u
+                        }
+                        Err(GetUpdatesError::Conflict(desc)) => {
+                            consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                            let backoff_secs = (2u64 << consecutive_poll_errors.min(4)).min(30);
+                            warn!(
+                                description = %desc,
+                                backoff_secs,
+                                "Telegram getUpdates 409 conflict (stale webhook or duplicate instance); clearing webhook and backing off"
+                            );
+                            if let Err(del_err) = handler.tg.delete_webhook().await {
+                                warn!(error = %del_err, "Failed clearing webhook during 409 recovery");
+                            }
                             tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                                _ = self.shutdown_rx.changed() => {
-                                    if *self.shutdown_rx.borrow() {
+                                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                                _ = shutdown_rx.changed() => {
+                                    if *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Err(GetUpdatesError::Other(e)) => {
+                            consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                            let backoff_secs = (2u64 << consecutive_poll_errors.saturating_sub(1).min(4)).min(30);
+                            warn!(error = %e, backoff_secs, "Telegram getUpdates failed; retrying with backoff");
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                                _ = shutdown_rx.changed() => {
+                                    if *shutdown_rx.borrow() {
                                         break;
                                     }
                                 }
@@ -111,8 +166,8 @@ impl CommandHandler {
                         }
                     }
                 }
-                _ = self.shutdown_rx.changed() => {
-                    if *self.shutdown_rx.borrow() {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
                         break;
                     }
                     continue;
@@ -123,17 +178,53 @@ impl CommandHandler {
                 let next_offset = upd.update_id + 1;
                 if next_offset > offset {
                     offset = next_offset;
-                    if let Err(e) = self.db.set_telegram_update_offset(offset).await {
+                    if let Err(e) = handler.db.set_telegram_update_offset(offset).await {
                         warn!(error = %e, "Failed persisting telegram_update_offset");
                     }
                 }
 
                 if let Some(msg) = upd.message {
-                    self.handle_message(msg).await;
+                    let h = Arc::clone(&handler);
+                    let sem = Arc::clone(&cmd_semaphore);
+                    tokio::spawn(async move {
+                        let Ok(_permit) = sem.acquire_owned().await else {
+                            return;
+                        };
+                        h.handle_message(msg).await;
+                    });
                 }
                 if let Some(cb) = upd.callback_query {
-                    self.handle_callback_query(cb).await;
+                    let h = Arc::clone(&handler);
+                    let sem = Arc::clone(&cmd_semaphore);
+                    tokio::spawn(async move {
+                        let Ok(_permit) = sem.acquire_owned().await else {
+                            return;
+                        };
+                        h.handle_callback_query(cb).await;
+                    });
                 }
+            }
+        }
+    }
+
+    async fn send_reply(&self, chat_id: &str, html: &str, markup: Option<Value>) {
+        match self.tg.send_html_with_markup(chat_id, html, markup).await {
+            TelegramSendOutcome::Sent(_) => {}
+            TelegramSendOutcome::RateLimited {
+                retry_after_secs,
+                description,
+            } => {
+                warn!(
+                    chat_id,
+                    retry_after_secs,
+                    description = %description,
+                    "Telegram command reply hit rate limit"
+                );
+            }
+            TelegramSendOutcome::PermanentError(e)
+            | TelegramSendOutcome::RetryableError(e)
+            | TelegramSendOutcome::AmbiguousTransportError(e) => {
+                warn!(chat_id, error = %e, "Failed delivering Telegram command reply");
             }
         }
     }
@@ -146,6 +237,24 @@ impl CommandHandler {
         let trimmed = text.trim();
         if !trimmed.starts_with('/') {
             return;
+        }
+
+        let mut parts = trimmed.split_whitespace();
+        let raw_cmd = parts.next().unwrap_or("");
+        // Parse `/command@BotUsername` BEFORE authorization so commands explicitly addressed
+        // to another bot in a shared group are silently ignored instead of spamming warnings.
+        let mut cmd_split = raw_cmd.splitn(2, '@');
+        let cmd = cmd_split.next().unwrap_or(raw_cmd).to_ascii_lowercase();
+        if let Some(target_bot) = cmd_split.next().filter(|s| !s.is_empty()) {
+            if let Some(my_bot) = self.bot_username.read().unwrap().as_deref() {
+                if !target_bot.eq_ignore_ascii_case(my_bot) {
+                    debug!(
+                        target_bot,
+                        my_bot, "Ignoring group command addressed to another bot"
+                    );
+                    return;
+                }
+            }
         }
 
         let Some(user) = &msg.from else {
@@ -165,150 +274,136 @@ impl CommandHandler {
             );
             if self.unauth_reply_cache.get(&user.id).await.is_none() {
                 self.unauth_reply_cache.insert(user.id, ()).await;
-                let _ = self
-                    .tg
-                    .send_html(
-                        &chat_id_str,
-                        "⛔ <b>无权限操作</b>\n当前账号不在管理员白名单内，无法执行管理指令。",
-                    )
-                    .await;
+                self.send_reply(
+                    &chat_id_str,
+                    "⛔ <b>无权限操作</b>\n当前账号不在管理员白名单内，无法执行管理指令。",
+                    None,
+                )
+                .await;
             }
             return;
         }
 
-        let mut parts = trimmed.split_whitespace();
-        let raw_cmd = parts.next().unwrap_or("");
-        // Strip optional `@BotUsername` suffix used in group chats
-        let cmd = raw_cmd
-            .split('@')
-            .next()
-            .unwrap_or(raw_cmd)
-            .to_ascii_lowercase();
         let args: Vec<&str> = parts.collect();
-
         debug!(user_id = user.id, cmd = %cmd, ?args, "Executing authorized admin command");
 
         match cmd.as_str() {
             "/start" | "/menu" => {
                 let reply = self.cmd_start(&chat_id_str).await;
                 let kb = build_menu_keyboard(self.monitor_state.is_paused());
-                let _ = self
-                    .tg
-                    .send_html_with_markup(&chat_id_str, &reply, Some(kb))
-                    .await;
+                self.send_reply(&chat_id_str, &reply, Some(kb)).await;
             }
             "/chatid" => {
                 let reply = self.cmd_chatid(&chat_id_str);
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/check" => {
                 let reply = self.cmd_check().await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/test" => {
                 let reply = self.cmd_test().await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/status" => {
                 let reply = self.cmd_status().await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/pause" => {
                 let reply = self.cmd_pause().await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/resume" => {
                 let reply = self.cmd_resume().await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/stats" => {
                 let reply = self.cmd_stats().await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/summary" => {
                 let reply = self.cmd_summary(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/recent" => {
                 let reply = self.cmd_recent().await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/token" => {
                 let reply = self.cmd_token().await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/min" => {
                 let reply = self.cmd_min(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/whale" => {
                 let reply = self.cmd_whale(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/types" => {
                 let reply = self.cmd_types(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/report" => {
                 let reply = self.cmd_report(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/labels" => {
                 let reply = self.cmd_labels();
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/label" => {
                 let reply = self.cmd_label(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/unlabel" => {
                 let reply = self.cmd_unlabel(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/watch" => {
                 let reply = self.cmd_watch(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/unwatch" => {
                 let reply = self.cmd_unwatch(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/ignore" => {
                 let reply = self.cmd_ignore(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/unignore" => {
                 let reply = self.cmd_unignore(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/backfill" => {
                 let reply = self.cmd_backfill(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/add" => {
                 let reply = self.cmd_add(&args, user.id).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/remove" => {
                 let reply = self.cmd_remove(&args).await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/list" => {
                 let reply = self.cmd_list().await;
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             "/help" => {
                 let reply = format_help_message();
-                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+                self.send_reply(&chat_id_str, &reply, None).await;
             }
             _ => {
-                let _ = self
-                    .tg
-                    .send_html(
-                        &chat_id_str,
-                        "❓ 未知指令，请发送 /menu 打开菜单或 /help 查看全部可用命令。",
-                    )
-                    .await;
+                self.send_reply(
+                    &chat_id_str,
+                    "❓ 未知指令，请发送 /menu 打开菜单或 /help 查看全部可用命令。",
+                    None,
+                )
+                .await;
             }
         }
     }
@@ -362,7 +457,7 @@ impl CommandHandler {
         } else {
             None
         };
-        let _ = self.tg.send_html_with_markup(&chat_id, &reply, kb).await;
+        self.send_reply(&chat_id, &reply, kb).await;
     }
 
     async fn cmd_check(&self) -> String {
@@ -629,6 +724,7 @@ impl CommandHandler {
     async fn cmd_token(&self) -> String {
         let tokens = self.monitor_state.active_tokens();
         let global_min = self.monitor_state.min_transfer_amount();
+        let counts_by_token = self.db.count_events_by_token().await.unwrap_or_default();
         let mut enriched_list = Vec::with_capacity(tokens.len());
         for token in tokens {
             let price = if let Ok(addr) = token.parsed_address() {
@@ -636,11 +732,7 @@ impl CommandHandler {
             } else {
                 None
             };
-            let count = self
-                .db
-                .count_events_for_token(&token.address)
-                .await
-                .unwrap_or(0);
+            let count = counts_by_token.get(&token.address).copied().unwrap_or(0);
             enriched_list.push((token, price, count));
         }
         format_tokens_info(&enriched_list, &global_min)
@@ -747,8 +839,17 @@ impl CommandHandler {
             return format!("❌ 保存代币到数据库失败：{}", escape_html(&e.to_string()));
         }
 
+        // Re-read persisted row so re-enabling an existing token preserves its per-token min_transfer_amount.
+        let stored_token = self
+            .db
+            .get_token(&token.address)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(token);
+
         // Update live registry & trigger immediate WebSocket resubscription
-        self.monitor_state.upsert_token(token.clone());
+        self.monitor_state.upsert_token(stored_token.clone());
 
         // Warm price & DEX pool cache in background
         let price_svc = Arc::clone(self.enrichment.price_service());
@@ -764,13 +865,13 @@ impl CommandHandler {
              合约地址：<code>{}</code>\n\
              直达：<a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a> · <a href=\"https://gmgn.ai/bsc/token/{}\">GMGN</a>\n\n\
              WebSocket 实时订阅已自动热更新生效。",
-            escape_html(&token.name),
-            escape_html(&token.symbol),
-            token.decimals,
-            escape_html(&token.checksum_address),
-            escape_html(&token.checksum_address),
-            escape_html(&token.checksum_address),
-            escape_html(&token.checksum_address),
+            escape_html(&stored_token.name),
+            escape_html(&stored_token.symbol),
+            stored_token.decimals,
+            escape_html(&stored_token.checksum_address),
+            escape_html(&stored_token.checksum_address),
+            escape_html(&stored_token.checksum_address),
+            escape_html(&stored_token.checksum_address),
         )
     }
 
@@ -928,7 +1029,13 @@ impl CommandHandler {
             };
         }
 
-        let trimmed = args[0].trim().trim_start_matches('$');
+        let cleaned: String = args[0]
+            .trim()
+            .trim_start_matches('$')
+            .chars()
+            .filter(|&c| c != ',' && c != '_')
+            .collect();
+        let trimmed = cleaned.as_str();
         let new_usd = if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
             None
         } else {

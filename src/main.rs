@@ -4,7 +4,7 @@ use bsc_token_monitor::config::Config;
 use bsc_token_monitor::db::Database;
 use bsc_token_monitor::enrich::price::PriceService;
 use bsc_token_monitor::enrich::EnrichmentService;
-use bsc_token_monitor::health::{run_health_server, HealthState};
+use bsc_token_monitor::health::{bind_health_listener, serve_health_server, HealthState};
 use bsc_token_monitor::monitor::digest::DigestScheduler;
 use bsc_token_monitor::monitor::reconciler::BlockReconciler;
 use bsc_token_monitor::monitor::{EventProcessor, MonitorRuntimeConfig, MonitorState};
@@ -256,7 +256,10 @@ async fn main() -> Result<()> {
         wake_dispatcher.notify_one();
     }
 
-    // 7. Spawn independent background tasks
+    // 7. Bind HTTP server early so port conflicts fail fast, then spawn background tasks
+    let http_listener = bind_health_listener(cfg.port)
+        .await
+        .context("healthcheck/web HTTP server bind failed")?;
     let mut handles = Vec::new();
 
     // Healthcheck & Web Console HTTP server
@@ -273,10 +276,9 @@ async fn main() -> Result<()> {
             wake_dispatcher: Arc::clone(&wake_dispatcher),
             started_at,
         };
-        let port = cfg.port;
         let srx = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
-            run_health_server(port, health_state, srx).await;
+            serve_health_server(http_listener, health_state, srx).await;
         }));
     }
 

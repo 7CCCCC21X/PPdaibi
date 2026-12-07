@@ -6,11 +6,15 @@ use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_HTTP_TIMEOUT: Duration = Duration::from_secs(40);
+/// Telegram Bot API hard limit is 4,096 characters; leave headroom for closing tags & notice.
+const TELEGRAM_MAX_HTML_CHARS: usize = 4_000;
+const TRUNCATION_NOTICE: &str = "\n\n<i>…（消息过长已自动截断）</i>";
 
 #[derive(Debug, Clone)]
 pub enum TelegramSendOutcome {
@@ -24,6 +28,25 @@ pub enum TelegramSendOutcome {
     /// Network timeout or mid-response reset after transmitting request: delivery is uncertain.
     AmbiguousTransportError(String),
 }
+
+#[derive(Debug)]
+pub enum GetUpdatesError {
+    /// HTTP 409 Conflict (webhook active or another poller using the same bot token).
+    Conflict(String),
+    /// Any other transient/API error.
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for GetUpdatesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(msg) => write!(f, "Telegram getUpdates HTTP 409 conflict: {msg}"),
+            Self::Other(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for GetUpdatesError {}
 
 #[derive(Debug, Deserialize)]
 struct TgResponse<T> {
@@ -91,6 +114,128 @@ pub struct TgWebhookInfo {
     pub pending_update_count: Option<i64>,
 }
 
+/// Strip request URLs from `reqwest::Error` so `TELEGRAM_BOT_TOKEN` in `/bot<TOKEN>/...`
+/// can NEVER leak into logs, SQLite `last_error`, or unauthenticated diagnostic APIs.
+fn sanitize_tg_err(err: reqwest::Error) -> reqwest::Error {
+    err.without_url()
+}
+
+fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, 300))
+}
+
+/// Safely truncate Telegram HTML to stay within Telegram's 4,096-character limit without
+/// slicing inside `<tag>` / `&entity;` tokens and while closing any open formatting tags.
+pub fn truncate_telegram_html(html: &str, max_chars: usize) -> Cow<'_, str> {
+    let total_chars = html.chars().count();
+    if total_chars <= max_chars {
+        return Cow::Borrowed(html);
+    }
+
+    let suffix_reserve = TRUNCATION_NOTICE.chars().count() + 64;
+    let budget = max_chars.saturating_sub(suffix_reserve).max(64);
+
+    let mut out = String::with_capacity(budget + suffix_reserve);
+    let mut open_tags: Vec<String> = Vec::new();
+    let mut emitted_chars = 0usize;
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'<' {
+            let Some(rel_end) = html[i..].find('>') else {
+                break;
+            };
+            let tag_str = &html[i..=i + rel_end];
+            let tag_chars = tag_str.chars().count();
+            if emitted_chars + tag_chars > budget {
+                break;
+            }
+
+            let inner = tag_str[1..tag_str.len() - 1].trim();
+            if let Some(closing) = inner.strip_prefix('/') {
+                let name = closing
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if let Some(pos) = open_tags.iter().rposition(|t| t == &name) {
+                    open_tags.remove(pos);
+                }
+            } else if !inner.ends_with('/') {
+                let name = inner
+                    .split(|c: char| c.is_whitespace() || c == '=')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(
+                    name.as_str(),
+                    "b" | "strong"
+                        | "i"
+                        | "em"
+                        | "u"
+                        | "ins"
+                        | "s"
+                        | "strike"
+                        | "del"
+                        | "code"
+                        | "pre"
+                        | "a"
+                        | "blockquote"
+                        | "tg-spoiler"
+                ) {
+                    open_tags.push(name);
+                }
+            }
+
+            out.push_str(tag_str);
+            emitted_chars += tag_chars;
+            i += rel_end + 1;
+        } else if b == b'&' {
+            if let Some(rel_semi) = html[i..].find(';') {
+                if rel_semi <= 12 {
+                    let entity = &html[i..=i + rel_semi];
+                    let ent_chars = entity.chars().count();
+                    if emitted_chars + ent_chars > budget {
+                        break;
+                    }
+                    out.push_str(entity);
+                    emitted_chars += ent_chars;
+                    i += rel_semi + 1;
+                    continue;
+                }
+            }
+            if emitted_chars + 1 > budget {
+                break;
+            }
+            out.push('&');
+            emitted_chars += 1;
+            i += 1;
+        } else {
+            let ch = html[i..].chars().next().unwrap();
+            if emitted_chars + 1 > budget {
+                break;
+            }
+            out.push(ch);
+            emitted_chars += 1;
+            i += ch.len_utf8();
+        }
+    }
+
+    for tag in open_tags.into_iter().rev() {
+        out.push_str("</");
+        out.push_str(&tag);
+        out.push('>');
+    }
+    out.push_str(TRUNCATION_NOTICE);
+    Cow::Owned(out)
+}
+
 pub struct TelegramClient {
     http: Client,
     api_base: String,
@@ -128,9 +273,10 @@ impl TelegramClient {
         reply_markup: Option<Value>,
     ) -> TelegramSendOutcome {
         let url = self.endpoint("sendMessage");
+        let safe_html = truncate_telegram_html(html, TELEGRAM_MAX_HTML_CHARS);
         let mut payload = json!({
             "chat_id": chat_id,
-            "text": html,
+            "text": safe_html.as_ref(),
             "parse_mode": "HTML",
             "disable_web_page_preview": true,
             "link_preview_options": { "is_disabled": true }
@@ -146,6 +292,7 @@ impl TelegramClient {
             .json(&payload)
             .send()
             .await
+            .map_err(sanitize_tg_err)
         {
             Ok(r) => r,
             Err(e) => {
@@ -162,7 +309,8 @@ impl TelegramClient {
         };
 
         let status = resp.status();
-        let body_text = match resp.text().await {
+        let retry_after_hdr = parse_retry_after_header(resp.headers());
+        let body_text = match resp.text().await.map_err(sanitize_tg_err) {
             Ok(t) => t,
             Err(e) => {
                 return TelegramSendOutcome::AmbiguousTransportError(format!(
@@ -184,8 +332,9 @@ impl TelegramClient {
                 let retry_after = parsed
                     .parameters
                     .and_then(|p| p.retry_after)
+                    .or(retry_after_hdr)
                     .unwrap_or(5)
-                    .max(1);
+                    .clamp(1, 300);
                 return TelegramSendOutcome::RateLimited {
                     retry_after_secs: retry_after,
                     description: desc,
@@ -199,7 +348,7 @@ impl TelegramClient {
 
         if status.as_u16() == 429 {
             return TelegramSendOutcome::RateLimited {
-                retry_after_secs: 5,
+                retry_after_secs: retry_after_hdr.unwrap_or(5),
                 description: format!(
                     "HTTP 429: {}",
                     body_text.chars().take(160).collect::<String>()
@@ -226,6 +375,28 @@ impl TelegramClient {
         ))
     }
 
+    async fn check_ok_response(&self, method: &str, resp: reqwest::Response) -> Result<()> {
+        let status = resp.status();
+        let body_text = resp
+            .text()
+            .await
+            .map_err(sanitize_tg_err)
+            .with_context(|| format!("failed reading {method} response body (HTTP {status})"))?;
+        if let Ok(parsed) = serde_json::from_str::<TgResponse<Value>>(&body_text) {
+            if !parsed.ok {
+                let desc = parsed
+                    .description
+                    .unwrap_or_else(|| format!("HTTP {status}"));
+                anyhow::bail!("Telegram {method} returned ok=false: {desc}");
+            }
+            return Ok(());
+        }
+        if !status.is_success() {
+            anyhow::bail!("{method} HTTP {status}");
+        }
+        Ok(())
+    }
+
     pub async fn answer_callback_query(
         &self,
         callback_query_id: &str,
@@ -247,11 +418,9 @@ impl TelegramClient {
             .json(&payload)
             .send()
             .await
+            .map_err(sanitize_tg_err)
             .context("answerCallbackQuery failed")?;
-        if !resp.status().is_success() {
-            anyhow::bail!("answerCallbackQuery HTTP {}", resp.status());
-        }
-        Ok(())
+        self.check_ok_response("answerCallbackQuery", resp).await
     }
 
     pub async fn get_me(&self) -> Result<TgBotInfo> {
@@ -262,11 +431,13 @@ impl TelegramClient {
             .timeout(SEND_TIMEOUT)
             .send()
             .await
+            .map_err(sanitize_tg_err)
             .context("Telegram getMe request failed")?;
         let status = resp.status();
         let body: TgResponse<TgBotInfo> = resp
             .json()
             .await
+            .map_err(sanitize_tg_err)
             .with_context(|| format!("invalid getMe JSON (HTTP {status})"))?;
         if !body.ok {
             let desc = body.description.unwrap_or_else(|| format!("HTTP {status}"));
@@ -284,11 +455,13 @@ impl TelegramClient {
             .timeout(SEND_TIMEOUT)
             .send()
             .await
+            .map_err(sanitize_tg_err)
             .context("Telegram getWebhookInfo request failed")?;
         let status = resp.status();
         let body: TgResponse<TgWebhookInfo> = resp
             .json()
             .await
+            .map_err(sanitize_tg_err)
             .with_context(|| format!("invalid getWebhookInfo JSON (HTTP {status})"))?;
         if !body.ok {
             let desc = body.description.unwrap_or_else(|| format!("HTTP {status}"));
@@ -308,14 +481,16 @@ impl TelegramClient {
             .json(&json!({ "drop_pending_updates": false }))
             .send()
             .await
+            .map_err(sanitize_tg_err)
             .context("Telegram deleteWebhook request failed")?;
-        if !resp.status().is_success() {
-            anyhow::bail!("deleteWebhook HTTP {}", resp.status());
-        }
-        Ok(())
+        self.check_ok_response("deleteWebhook", resp).await
     }
 
-    pub async fn get_updates(&self, offset: i64, poll_timeout_secs: u64) -> Result<Vec<TgUpdate>> {
+    pub async fn get_updates(
+        &self,
+        offset: i64,
+        poll_timeout_secs: u64,
+    ) -> std::result::Result<Vec<TgUpdate>, GetUpdatesError> {
         let url = self.endpoint("getUpdates");
         let payload = json!({
             "offset": offset,
@@ -329,19 +504,40 @@ impl TelegramClient {
             .json(&payload)
             .send()
             .await
-            .context("Telegram getUpdates request failed")?;
+            .map_err(sanitize_tg_err)
+            .context("Telegram getUpdates request failed")
+            .map_err(GetUpdatesError::Other)?;
 
         let status = resp.status();
-        let body: TgResponse<Vec<TgUpdate>> = resp
-            .json()
+        let body_text = resp
+            .text()
             .await
-            .with_context(|| format!("invalid getUpdates JSON (HTTP {status})"))?;
+            .map_err(sanitize_tg_err)
+            .with_context(|| format!("failed reading getUpdates response (HTTP {status})"))
+            .map_err(GetUpdatesError::Other)?;
 
-        if !body.ok {
+        if let Ok(body) = serde_json::from_str::<TgResponse<Vec<TgUpdate>>>(&body_text) {
+            if body.ok {
+                return Ok(body.result.unwrap_or_default());
+            }
+            let code = body.error_code.unwrap_or(status.as_u16() as i64);
             let desc = body.description.unwrap_or_else(|| format!("HTTP {status}"));
-            anyhow::bail!("Telegram getUpdates returned ok=false: {desc}");
+            if code == 409 || status.as_u16() == 409 {
+                return Err(GetUpdatesError::Conflict(desc));
+            }
+            return Err(GetUpdatesError::Other(anyhow::anyhow!(
+                "Telegram getUpdates returned ok=false (HTTP {code}): {desc}"
+            )));
         }
-        Ok(body.result.unwrap_or_default())
+
+        if status.as_u16() == 409 {
+            return Err(GetUpdatesError::Conflict(
+                body_text.chars().take(160).collect(),
+            ));
+        }
+        Err(GetUpdatesError::Other(anyhow::anyhow!(
+            "invalid getUpdates JSON (HTTP {status})"
+        )))
     }
 
     /// Register slash commands for the Telegram Menu button across default, private, and group chats,
@@ -394,10 +590,9 @@ impl TelegramClient {
                 .json(&payload)
                 .send()
                 .await
+                .map_err(sanitize_tg_err)
                 .context("setMyCommands failed")?;
-            if !resp.status().is_success() {
-                anyhow::bail!("setMyCommands HTTP {}", resp.status());
-            }
+            self.check_ok_response("setMyCommands", resp).await?;
         }
 
         // Explicitly enable Telegram's native commands Menu button (☰ Menu)
@@ -412,11 +607,51 @@ impl TelegramClient {
             .json(&menu_payload)
             .send()
             .await
+            .map_err(sanitize_tg_err)
             .context("setChatMenuButton failed")?;
-        if !menu_resp.status().is_success() {
-            anyhow::bail!("setChatMenuButton HTTP {}", menu_resp.status());
-        }
+        self.check_ok_response("setChatMenuButton", menu_resp).await
+    }
+}
 
-        Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_truncate_telegram_html_preserves_short_and_closes_open_tags() {
+        let short = "<b>Hello</b> <code>0x1234</code>";
+        assert!(matches!(
+            truncate_telegram_html(short, 4000),
+            Cow::Borrowed(_)
+        ));
+
+        let long = format!(
+            "<b>Header</b>\n<a href=\"https://bscscan.com/tx/0x1\"><code>{}</code></a>",
+            "x".repeat(500)
+        );
+        let truncated = truncate_telegram_html(&long, 200);
+        assert!(truncated.chars().count() <= 200);
+        assert!(truncated.contains("</code></a>"));
+        assert!(truncated.ends_with(TRUNCATION_NOTICE));
+    }
+
+    #[tokio::test]
+    async fn test_telegram_error_never_leaks_bot_token() {
+        let secret_token = "999999:SUPER_SECRET_BOT_TOKEN_XYZ";
+        // Unreachable local port so reqwest returns a connection error
+        let client =
+            TelegramClient::new("http://127.0.0.1:1".to_string(), secret_token.to_string())
+                .unwrap();
+        let outcome = client.send_html("12345", "<b>hi</b>").await;
+        let err_msg = format!("{outcome:?}");
+        assert!(
+            !err_msg.contains(secret_token),
+            "Telegram error leaked bot token: {err_msg}"
+        );
+        let get_me_err = client.get_me().await.unwrap_err().to_string();
+        assert!(
+            !get_me_err.contains(secret_token),
+            "get_me error leaked bot token: {get_me_err}"
+        );
     }
 }

@@ -1,4 +1,4 @@
-use crate::db::InsertTransferOutcome;
+use crate::db::{escape_like_pattern, InsertTransferOutcome};
 use crate::types::{
     MonitoredToken, NewTransferEvent, NotificationRecord, QueueCounts, RecentBlockRecord,
     StatsSummary, TransferEventRecord, TransferQueryFilter, TransferTypeBreakdown,
@@ -149,6 +149,21 @@ pub async fn count_events_for_token(pool: &SqlitePool, address_lower: &str) -> R
     Ok(row.get("cnt"))
 }
 
+pub async fn count_events_by_token(pool: &SqlitePool) -> Result<HashMap<String, i64>> {
+    let rows = sqlx::query(
+        "SELECT token_address, COUNT(*) AS cnt FROM transfer_events WHERE reorged = 0 GROUP BY token_address",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let addr: String = r.get("token_address");
+        let cnt: i64 = r.get("cnt");
+        out.insert(addr, cnt);
+    }
+    Ok(out)
+}
+
 pub async fn upsert_recent_block(pool: &SqlitePool, block: &RecentBlockRecord) -> Result<()> {
     sqlx::query(
         r#"
@@ -156,7 +171,11 @@ pub async fn upsert_recent_block(pool: &SqlitePool, block: &RecentBlockRecord) -
         VALUES (?1, ?2, ?3, ?4, ?5)
         ON CONFLICT (block_number) DO UPDATE SET
             block_hash = excluded.block_hash,
-            parent_hash = excluded.parent_hash,
+            parent_hash = CASE
+                WHEN excluded.parent_hash = '' AND recent_blocks.block_hash = excluded.block_hash
+                THEN recent_blocks.parent_hash
+                ELSE excluded.parent_hash
+            END,
             block_timestamp = excluded.block_timestamp,
             processed_at = excluded.processed_at
         "#,
@@ -331,51 +350,37 @@ pub async fn mark_event_reorged(
     tx_hash: &str,
     log_index: i32,
 ) -> Result<Option<TransferEventRecord>> {
-    let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        "SELECT * FROM transfer_events WHERE tx_hash = ?1 AND log_index = ?2 AND reorged = 0",
+        r#"
+        UPDATE transfer_events
+        SET reorged = 1
+        WHERE tx_hash = ?1 AND log_index = ?2 AND reorged = 0
+        RETURNING *
+        "#,
     )
     .bind(tx_hash)
     .bind(i64::from(log_index))
-    .fetch_optional(&mut *tx)
+    .fetch_optional(pool)
     .await?;
-
-    if let Some(r) = row {
-        let mut rec = map_transfer_row(&r);
-        sqlx::query("UPDATE transfer_events SET reorged = 1 WHERE id = ?1")
-            .bind(rec.id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        rec.reorged = true;
-        Ok(Some(rec))
-    } else {
-        tx.commit().await?;
-        Ok(None)
-    }
+    Ok(row.as_ref().map(map_transfer_row))
 }
 
 pub async fn mark_block_hash_reorged(
     pool: &SqlitePool,
     block_hash: &str,
 ) -> Result<Vec<TransferEventRecord>> {
-    let mut tx = pool.begin().await?;
-    let rows = sqlx::query("SELECT * FROM transfer_events WHERE block_hash = ?1 AND reorged = 0")
-        .bind(block_hash)
-        .fetch_all(&mut *tx)
-        .await?;
-    let mut records: Vec<TransferEventRecord> = rows.iter().map(map_transfer_row).collect();
-    if !records.is_empty() {
-        sqlx::query("UPDATE transfer_events SET reorged = 1 WHERE block_hash = ?1 AND reorged = 0")
-            .bind(block_hash)
-            .execute(&mut *tx)
-            .await?;
-        for rec in &mut records {
-            rec.reorged = true;
-        }
-    }
-    tx.commit().await?;
-    Ok(records)
+    let rows = sqlx::query(
+        r#"
+        UPDATE transfer_events
+        SET reorged = 1
+        WHERE block_hash = ?1 AND reorged = 0
+        RETURNING *
+        "#,
+    )
+    .bind(block_hash)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(map_transfer_row).collect())
 }
 
 pub async fn get_recent_transfers(
@@ -449,51 +454,29 @@ pub async fn claim_next_notification(
     lease_secs: i64,
 ) -> Result<Option<NotificationRecord>> {
     let lease_until = now + lease_secs;
-    let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        r#"
-        SELECT * FROM notification_queue
-        WHERE status = 'pending' AND next_attempt_at <= ?1
-        ORDER BY priority DESC, next_attempt_at ASC, id ASC
-        LIMIT 1
-        "#,
-    )
-    .bind(now)
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    let Some(r) = row else {
-        tx.commit().await?;
-        return Ok(None);
-    };
-
-    let mut rec = map_notification_row(&r);
-    let updated = sqlx::query(
         r#"
         UPDATE notification_queue
         SET status = 'sending',
             attempt_count = attempt_count + 1,
             lease_until = ?2,
-            updated_at = ?3
-        WHERE id = ?1 AND status = 'pending'
+            updated_at = ?1
+        WHERE id = (
+            SELECT id
+            FROM notification_queue
+            WHERE status = 'pending' AND next_attempt_at <= ?1
+            ORDER BY priority DESC, next_attempt_at ASC, id ASC
+            LIMIT 1
+        )
+          AND status = 'pending'
+        RETURNING *
         "#,
     )
-    .bind(rec.id)
-    .bind(lease_until)
     .bind(now)
-    .execute(&mut *tx)
+    .bind(lease_until)
+    .fetch_optional(pool)
     .await?;
-
-    tx.commit().await?;
-    if updated.rows_affected() == 0 {
-        return Ok(None);
-    }
-
-    rec.status = "sending".to_string();
-    rec.attempt_count += 1;
-    rec.lease_until = Some(lease_until);
-    rec.updated_at = now;
-    Ok(Some(rec))
+    Ok(row.as_ref().map(map_notification_row))
 }
 
 pub async fn recover_expired_leases(
@@ -560,7 +543,7 @@ pub async fn mark_notification_sent(
             lease_until = NULL,
             last_error = NULL,
             updated_at = ?3
-        WHERE id = ?1
+        WHERE id = ?1 AND status = 'sending'
         "#,
     )
     .bind(id)
@@ -592,7 +575,7 @@ pub async fn reschedule_notification(
             lease_until = NULL,
             last_error = ?5,
             updated_at = ?6
-        WHERE id = ?1
+        WHERE id = ?1 AND status = 'sending'
         "#,
     )
     .bind(id)
@@ -619,7 +602,7 @@ pub async fn mark_notification_dead_letter(
             lease_until = NULL,
             last_error = ?2,
             updated_at = ?3
-        WHERE id = ?1
+        WHERE id = ?1 AND status = 'sending'
         "#,
     )
     .bind(id)
@@ -668,30 +651,99 @@ pub async fn get_dead_letter_notifications(
     Ok(rows.iter().map(map_notification_row).collect())
 }
 
-pub async fn retry_dead_letter_notifications(pool: &SqlitePool, now: i64) -> Result<u64> {
+pub async fn retry_dead_letter_notifications(
+    pool: &SqlitePool,
+    default_chat_id: &str,
+    whale_chat_id: &str,
+    now: i64,
+) -> Result<u64> {
     let res = sqlx::query(
         r#"
         UPDATE notification_queue
         SET status = 'pending',
+            chat_id = CASE
+                WHEN dedupe_key LIKE 'whale:%' THEN ?3
+                ELSE ?2
+            END,
             attempt_count = 0,
             next_attempt_at = ?1,
             lease_until = NULL,
+            last_error = NULL,
             updated_at = ?1
         WHERE status = 'dead_letter'
         "#,
     )
     .bind(now)
+    .bind(default_chat_id)
+    .bind(whale_chat_id)
     .execute(pool)
     .await?;
     Ok(res.rows_affected())
 }
 
-pub async fn prune_old_sent_notifications(pool: &SqlitePool, older_than: i64) -> Result<u64> {
-    let res =
-        sqlx::query("DELETE FROM notification_queue WHERE status = 'sent' AND updated_at < ?1")
-            .bind(older_than)
-            .execute(pool)
-            .await?;
+pub async fn prune_old_sent_notifications(
+    pool: &SqlitePool,
+    older_than: i64,
+    batch_limit: i64,
+) -> Result<u64> {
+    let res = sqlx::query(
+        r#"
+        DELETE FROM notification_queue
+        WHERE id IN (
+            SELECT id FROM notification_queue
+            WHERE status = 'sent' AND updated_at < ?1
+            LIMIT ?2
+        )
+        "#,
+    )
+    .bind(older_than)
+    .bind(batch_limit)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn prune_old_transfer_events(
+    pool: &SqlitePool,
+    older_than: i64,
+    batch_limit: i64,
+) -> Result<u64> {
+    let res = sqlx::query(
+        r#"
+        DELETE FROM transfer_events
+        WHERE id IN (
+            SELECT id FROM transfer_events
+            WHERE created_at < ?1
+            LIMIT ?2
+        )
+        "#,
+    )
+    .bind(older_than)
+    .bind(batch_limit)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn prune_old_dead_letters(
+    pool: &SqlitePool,
+    older_than: i64,
+    batch_limit: i64,
+) -> Result<u64> {
+    let res = sqlx::query(
+        r#"
+        DELETE FROM notification_queue
+        WHERE id IN (
+            SELECT id FROM notification_queue
+            WHERE status = 'dead_letter' AND updated_at < ?1
+            LIMIT ?2
+        )
+        "#,
+    )
+    .bind(older_than)
+    .bind(batch_limit)
+    .execute(pool)
+    .await?;
     Ok(res.rows_affected())
 }
 
@@ -723,6 +775,12 @@ pub async fn get_stats_summary(pool: &SqlitePool, today_start_utc: i64) -> Resul
             COALESCE(SUM(CASE WHEN filtered_out = 1 THEN 1 ELSE 0 END), 0) AS filtered_events,
             COALESCE(SUM(CASE WHEN reorged = 1 THEN 1 ELSE 0 END), 0) AS reorged_events,
             COALESCE(SUM(CASE WHEN is_whale = 1 AND reorged = 0 THEN 1 ELSE 0 END), 0) AS whale_events,
+            COALESCE(SUM(CASE WHEN reorged = 0 AND transfer_type = 'transfer' THEN 1 ELSE 0 END), 0) AS type_transfer,
+            COALESCE(SUM(CASE WHEN reorged = 0 AND transfer_type = 'buy' THEN 1 ELSE 0 END), 0) AS type_buy,
+            COALESCE(SUM(CASE WHEN reorged = 0 AND transfer_type = 'sell' THEN 1 ELSE 0 END), 0) AS type_sell,
+            COALESCE(SUM(CASE WHEN reorged = 0 AND transfer_type = 'mint' THEN 1 ELSE 0 END), 0) AS type_mint,
+            COALESCE(SUM(CASE WHEN reorged = 0 AND transfer_type = 'burn' THEN 1 ELSE 0 END), 0) AS type_burn,
+            COALESCE(SUM(CASE WHEN reorged = 0 AND transfer_type NOT IN ('transfer', 'buy', 'sell', 'mint', 'burn') THEN 1 ELSE 0 END), 0) AS type_unknown,
             MAX(created_at) AS last_event_at
         FROM transfer_events
         "#,
@@ -731,25 +789,14 @@ pub async fn get_stats_summary(pool: &SqlitePool, today_start_utc: i64) -> Resul
     .fetch_one(pool)
     .await?;
 
-    let type_rows = sqlx::query(
-        "SELECT transfer_type, COUNT(*) AS cnt FROM transfer_events WHERE reorged = 0 GROUP BY transfer_type",
-    )
-    .fetch_all(pool)
-    .await?;
-
-    let mut breakdown = TransferTypeBreakdown::default();
-    for r in type_rows {
-        let t: String = r.get("transfer_type");
-        let cnt: i64 = r.get("cnt");
-        match t.as_str() {
-            "transfer" => breakdown.transfer = cnt,
-            "buy" => breakdown.buy = cnt,
-            "sell" => breakdown.sell = cnt,
-            "mint" => breakdown.mint = cnt,
-            "burn" => breakdown.burn = cnt,
-            _ => breakdown.unknown += cnt,
-        }
-    }
+    let breakdown = TransferTypeBreakdown {
+        transfer: ev_row.get("type_transfer"),
+        buy: ev_row.get("type_buy"),
+        sell: ev_row.get("type_sell"),
+        mint: ev_row.get("type_mint"),
+        burn: ev_row.get("type_burn"),
+        unknown: ev_row.get("type_unknown"),
+    };
 
     let queue = get_queue_counts(pool).await?;
 
@@ -870,7 +917,7 @@ pub async fn get_transfers_since(
         sqlx::query(
             r#"
             SELECT * FROM transfer_events
-            WHERE reorged = 0 AND block_timestamp >= ?1 AND LOWER(token_address) = ?2
+            WHERE reorged = 0 AND block_timestamp >= ?1 AND token_address = ?2
             ORDER BY block_timestamp DESC, id DESC
             LIMIT ?3
             "#,
@@ -909,7 +956,7 @@ pub async fn query_transfers(
         QueryBuilder::new("SELECT * FROM transfer_events WHERE reorged = 0");
 
     if let Some(tok) = filter.token_address.as_deref().filter(|s| !s.is_empty()) {
-        qb.push(" AND LOWER(token_address) = ");
+        qb.push(" AND token_address = ");
         qb.push_bind(tok.to_ascii_lowercase());
     }
     if let Some(tt) = filter.transfer_type.as_deref().filter(|s| !s.is_empty()) {
@@ -945,15 +992,16 @@ pub async fn query_transfers(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let pattern = format!("%{}%", q.to_ascii_lowercase());
+        let pattern = escape_like_pattern(&q.to_lowercase());
         qb.push(" AND (LOWER(tx_hash) LIKE ");
         qb.push_bind(pattern.clone());
-        qb.push(" OR LOWER(from_address) LIKE ");
+        qb.push(" ESCAPE '\\' OR LOWER(from_address) LIKE ");
         qb.push_bind(pattern.clone());
-        qb.push(" OR LOWER(to_address) LIKE ");
+        qb.push(" ESCAPE '\\' OR LOWER(to_address) LIKE ");
         qb.push_bind(pattern.clone());
-        qb.push(" OR LOWER(token_symbol) LIKE ");
+        qb.push(" ESCAPE '\\' OR LOWER(token_symbol) LIKE ");
         qb.push_bind(pattern);
+        qb.push(" ESCAPE '\\'");
         if !filter.matched_label_addresses.is_empty() {
             qb.push(" OR LOWER(from_address) IN (");
             {

@@ -3,8 +3,11 @@
 
   const STORAGE_KEY = "bsc_monitor_web_admin_token";
   const ALL_TYPES = ["buy", "sell", "transfer", "mint", "burn", "unknown"];
+  const VALID_TYPES = new Set(ALL_TYPES);
+  const VALID_LIMITS = new Set([20, 50, 100, 200]);
   const VALID_VIEWS = new Set(["feed", "analytics", "addresses", "control", "health"]);
   const WRITABLE_VIEWS = new Set(["addresses", "control", "health"]);
+  const ETH_ADDR_RE = /^0x[a-f0-9]{40}$/i;
 
   const state = {
     adminToken: localStorage.getItem(STORAGE_KEY) || "",
@@ -15,7 +18,13 @@
     soundEnabled: false,
     activeView: "feed",
     refreshTimer: null,
+    refreshInFlight: false,
     searchDebounceTimer: null,
+    transfersAbort: null,
+    transfersSeq: 0,
+    summaryAbort: null,
+    summarySeq: 0,
+    checkInFlight: false,
     overview: null,
     tokens: [],
     transfers: [],
@@ -36,11 +45,18 @@
       watchedOnly: false,
       hideFiltered: false,
     },
+    dirtyFields: {
+      min: false,
+      whaleUsd: false,
+      whaleAmt: false,
+      report: false,
+    },
     notifyTypesDirty: false,
     deadLetters: [],
     seenTransferKeys: new Set(),
     initializedFeed: false,
     activeDrawerTxKey: null,
+    activeDrawerSnapshot: "",
     tokenMinTarget: null,
     backfillTarget: { tokenAddress: null, symbol: null },
     confirmResolver: null,
@@ -142,7 +158,9 @@
       if (!Ctx) return;
       if (!state.audioCtx) state.audioCtx = new Ctx();
       const ctx = state.audioCtx;
-      if (ctx.state === "suspended") ctx.resume();
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
 
       const now = ctx.currentTime;
       const osc = ctx.createOscillator();
@@ -270,7 +288,7 @@
     }
   }
 
-  function applyRouteFromHash(force = false) {
+  function applyRouteFromHash(force = false, skipInitialLoad = false) {
     const currentHash = window.location.hash || "";
     if (!force && currentHash === lastAppliedHash) return;
     lastAppliedHash = currentHash;
@@ -283,17 +301,21 @@
     state.suppressHashSync = true;
     try {
       if (view === "feed") {
-        state.feedFilters.q = p.get("q") || "";
-        state.feedFilters.token = (p.get("token") || "").toLowerCase();
-        state.feedFilters.type = p.get("type") || "";
-        state.feedFilters.limit = Number(p.get("limit")) || 50;
+        const rawTok = (p.get("token") || "").trim().toLowerCase();
+        const rawType = (p.get("type") || "").trim().toLowerCase();
+        const rawLimit = Number(p.get("limit"));
+        state.feedFilters.q = (p.get("q") || "").slice(0, 128);
+        state.feedFilters.token = ETH_ADDR_RE.test(rawTok) ? rawTok : "";
+        state.feedFilters.type = VALID_TYPES.has(rawType) ? rawType : "";
+        state.feedFilters.limit = VALID_LIMITS.has(rawLimit) ? rawLimit : 50;
         state.feedFilters.whaleOnly = p.get("whale") === "1";
         state.feedFilters.watchedOnly = p.get("watched") === "1";
         state.feedFilters.hideFiltered = p.get("clean") === "1";
         syncFeedFilterControls();
       } else if (view === "analytics") {
+        const rawTok = (p.get("token") || "").trim().toLowerCase();
         state.summaryHours = Number(p.get("hours")) === 1 ? 1 : 24;
-        state.summaryToken = (p.get("token") || "").toLowerCase();
+        state.summaryToken = ETH_ADDR_RE.test(rawTok) ? rawTok : "";
         syncAnalyticsControls();
       } else if (view === "addresses") {
         const f = p.get("filter");
@@ -302,7 +324,7 @@
           b.classList.toggle("active", b.dataset.addrFilter === state.addressFilter);
         });
       }
-      switchView(view, false);
+      switchView(view, false, skipInitialLoad);
     } finally {
       state.suppressHashSync = false;
     }
@@ -353,7 +375,7 @@
     }
   }
 
-  function switchView(view, pushHistory = true) {
+  function switchView(view, pushHistory = true, skipAutoFetch = false) {
     if (!VALID_VIEWS.has(view)) view = "feed";
     state.activeView = view;
     $("main-wrap").dataset.activeView = view;
@@ -367,20 +389,33 @@
     });
     updateAuthUI();
     if (pushHistory) syncHash(true);
+    if (skipAutoFetch) return;
 
     if (view === "feed") {
-      loadTransfers();
+      loadTransfers(false);
     } else if (view === "analytics") {
       loadSummary();
     } else if (view === "addresses") {
       loadAddresses();
     } else if (view === "health") {
       loadDeadLetters();
-      runActiveDiagnostics(true);
+      runActiveDiagnostics(true, false);
     }
   }
 
   /* ==================== Auth & Overlays ==================== */
+
+  function hasAnyOverlayOpen() {
+    const ids = [
+      "confirm-modal",
+      "address-modal",
+      "backfill-modal",
+      "token-min-modal",
+      "auth-modal",
+      "transfer-drawer",
+    ];
+    return ids.some((id) => $(id)?.classList.contains("open"));
+  }
 
   function updateAuthUI() {
     const btnAuth = $("btn-auth");
@@ -390,12 +425,15 @@
     const bannerBtn = $("btn-banner-unlock");
     const onWritableView = WRITABLE_VIEWS.has(state.activeView);
 
-    // Disable write forms completely when WEB_ADMIN_TOKEN is not configured so users don't type in vain
+    // Disable write forms & controls consistently when WEB_ADMIN_TOKEN is not configured
     const disableInputs = !state.authConfigured;
     [
       "input-addr-address",
       "input-addr-label",
       "btn-save-address",
+      "btn-toggle-pause",
+      "btn-send-test",
+      "btn-backfill-all",
       "input-min-amount",
       "btn-save-min",
       "input-whale-usd",
@@ -410,6 +448,19 @@
     ].forEach((id) => {
       const el = $(id);
       if (el && el.dataset.busy !== "1") el.disabled = disableInputs;
+    });
+    document.querySelectorAll(".preset-min, .preset-report").forEach((el) => {
+      if (el.dataset.busy !== "1") el.disabled = disableInputs;
+    });
+    ["btn-retry-dead", "btn-clear-dead"].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      const shouldDisable = disableInputs || state.deadLetters.length === 0;
+      if (el.dataset.busy === "1") {
+        el.dataset.desiredDisabled = shouldDisable ? "1" : "0";
+      } else {
+        el.disabled = shouldDisable;
+      }
     });
 
     if (!state.authConfigured) {
@@ -465,6 +516,7 @@
   function closeDrawer() {
     $("transfer-drawer").classList.remove("open");
     state.activeDrawerTxKey = null;
+    state.activeDrawerSnapshot = "";
   }
 
   function closeTopmostOverlay() {
@@ -487,6 +539,11 @@
   }
 
   function askConfirm({ title, desc, okText = "确认执行", danger = true }) {
+    if (state.confirmResolver) {
+      const prev = state.confirmResolver;
+      state.confirmResolver = null;
+      prev(false);
+    }
     return new Promise((resolve) => {
       state.confirmResolver = resolve;
       $("confirm-title").textContent = title;
@@ -519,10 +576,14 @@
     try {
       await apiFetch("/api/auth/verify", { method: "POST" });
       state.unlocked = true;
-    } catch {
+    } catch (e) {
       state.unlocked = false;
-      state.adminToken = "";
-      localStorage.removeItem(STORAGE_KEY);
+      // Only wipe stored token when server explicitly rejects credentials (401/403),
+      // not on transient network hiccups or server restarts.
+      if (e && (e.status === 401 || e.status === 403)) {
+        state.adminToken = "";
+        localStorage.removeItem(STORAGE_KEY);
+      }
     }
     updateAuthUI();
   }
@@ -681,34 +742,37 @@
     $("kpi-dead-wrap").classList.toggle("has-alert", data.stats.queue.dead_letter > 0);
     $("kpi-reorgs").textContent = `重组 ${formatInt(data.stats.reorged_events)}`;
 
-    // Control pause button
+    // Control pause button (do not clobber text while a pause/resume request is in flight)
     const pauseBtn = $("btn-toggle-pause");
     const pauseDesc = $("pause-desc");
-    if (data.paused) {
-      pauseBtn.textContent = "恢复通知";
-      pauseBtn.className = "btn btn-success";
-      pauseDesc.textContent = "当前已暂停 Telegram 推送，后台仍在持续同步链上区块与记录数据";
-    } else {
-      pauseBtn.textContent = "暂停通知";
-      pauseBtn.className = "btn btn-danger";
-      pauseDesc.textContent = "当前已开启，链上捕获符合条件的转账后立即推送";
+    if (pauseBtn.dataset.busy !== "1") {
+      if (data.paused) {
+        pauseBtn.textContent = "恢复通知";
+        pauseBtn.className = "btn btn-success";
+      } else {
+        pauseBtn.textContent = "暂停通知";
+        pauseBtn.className = "btn btn-danger";
+      }
     }
+    pauseDesc.textContent = data.paused
+      ? "当前已暂停 Telegram 推送，后台仍在持续同步链上区块与记录数据"
+      : "当前已开启，链上捕获符合条件的转账后立即推送";
 
     if (data.telegram_chat_id) {
       $("test-chat-desc").textContent = `当前默认目标 Chat：${data.telegram_chat_id}（可在下方临时填其他数字 ID 实测）`;
     }
 
     const minInput = $("input-min-amount");
-    if (document.activeElement !== minInput) {
+    if (!state.dirtyFields.min && document.activeElement !== minInput) {
       minInput.value = data.min_transfer_amount || "0";
     }
 
     const whaleUsdInput = $("input-whale-usd");
-    if (document.activeElement !== whaleUsdInput) {
+    if (!state.dirtyFields.whaleUsd && document.activeElement !== whaleUsdInput) {
       whaleUsdInput.value = data.whale_threshold_usd || "0";
     }
     const whaleAmtInput = $("input-whale-amount");
-    if (document.activeElement !== whaleAmtInput) {
+    if (!state.dirtyFields.whaleAmt && document.activeElement !== whaleAmtInput) {
       whaleAmtInput.value = data.whale_threshold_amount || "0";
     }
 
@@ -726,7 +790,7 @@
     }
 
     const reportInput = $("input-report-hours");
-    if (document.activeElement !== reportInput) {
+    if (!state.dirtyFields.report && document.activeElement !== reportInput) {
       const hrs = Array.isArray(data.daily_report_hours) ? data.daily_report_hours : [];
       reportInput.value = hrs.length
         ? hrs.map((h) => String(h).padStart(2, "0")).join(",")
@@ -774,15 +838,23 @@
   }
 
   function populateTokenSelect(selectEl, tokens, selectedValue) {
-    selectEl.innerHTML = `<option value="">全部监控代币 (${tokens.length})</option>`;
-    for (const t of tokens) {
-      const opt = document.createElement("option");
-      opt.value = t.address.toLowerCase();
-      opt.textContent = `${t.symbol} (${t.name})${t.enabled ? "" : " [已停用]"}`;
-      selectEl.appendChild(opt);
+    const sig = tokens
+      .map((t) => `${t.address.toLowerCase()}|${t.symbol}|${t.name}|${t.enabled ? 1 : 0}`)
+      .join(";");
+    if (selectEl.dataset.optSig !== sig) {
+      selectEl.dataset.optSig = sig;
+      selectEl.innerHTML = `<option value="">全部监控代币 (${tokens.length})</option>`;
+      for (const t of tokens) {
+        const opt = document.createElement("option");
+        opt.value = t.address.toLowerCase();
+        opt.textContent = `${t.symbol} (${t.name})${t.enabled ? "" : " [已停用]"}`;
+        selectEl.appendChild(opt);
+      }
     }
     if (selectedValue && [...selectEl.options].some((o) => o.value === selectedValue)) {
-      selectEl.value = selectedValue;
+      if (selectEl.value !== selectedValue) selectEl.value = selectedValue;
+    } else if (!selectedValue && selectEl.value !== "") {
+      selectEl.value = "";
     }
   }
 
@@ -936,11 +1008,9 @@
         const key = `${r.tx_hash}:${r.log_index}`;
         const flashCls = newKeys.has(key) ? "is-new" : "";
         const typeCls = `badge-${escapeHtml(r.transfer_type || "unknown")}`;
-        const fromRule = findRuleByAddress(r.from_address);
-        const toRule = findRuleByAddress(r.to_address);
-        const isWatched = r.is_watched || Boolean(fromRule?.is_watched || toRule?.is_watched);
-        const fromLabel = fromRule?.label ?? r.from_label;
-        const toLabel = toRule?.label ?? r.to_label;
+        const isWatched = Boolean(r.is_watched);
+        const fromLabel = r.from_label || null;
+        const toLabel = r.to_label || null;
 
         const watchedHtml = isWatched ? `<span class="badge badge-watched">重点</span>` : "";
         const whaleHtml = r.is_whale ? `<span class="badge badge-whale">大额</span>` : "";
@@ -960,7 +1030,7 @@
         const deliveryCompact = formatDeliveryBadge(r, true);
 
         return `
-          <tr class="${flashCls}" data-tx-key="${escapeHtml(key)}">
+          <tr class="${flashCls}" data-tx-key="${escapeHtml(key)}" tabindex="0" aria-label="查看 ${escapeHtml(r.token_symbol)} ${escapeHtml(r.amount_formatted)} 转账详情">
             <td class="mono" style="white-space:nowrap;">
               <div>${escapeHtml(r.time_beijing)}</div>
               <div style="font-size:11px;color:var(--text-muted);">${escapeHtml(rel)} · ${srcTag} · ${deliveryCompact}</div>
@@ -1021,16 +1091,38 @@
     `;
   }
 
-  function openTransferDrawer(txKey) {
+  function openTransferDrawer(txKey, isBackgroundRefresh = false) {
     const r = state.transfers.find((x) => `${x.tx_hash}:${x.log_index}` === txKey);
     if (!r) return;
     state.activeDrawerTxKey = txKey;
 
     const fromRule = findRuleByAddress(r.from_address);
     const toRule = findRuleByAddress(r.to_address);
-    const fromLabel = fromRule?.label ?? r.from_label;
-    const toLabel = toRule?.label ?? r.to_label;
-    const isWatched = Boolean(fromRule?.is_watched || toRule?.is_watched || r.is_watched);
+    const fromLabel = r.from_label ?? fromRule?.label ?? null;
+    const toLabel = r.to_label ?? toRule?.label ?? null;
+    const isWatched = Boolean(r.is_watched || fromRule?.is_watched || toRule?.is_watched);
+
+    const snapshot = JSON.stringify([
+      txKey,
+      r.delivery_status,
+      r.delivery_error,
+      fromLabel,
+      toLabel,
+      isWatched,
+      Boolean(fromRule?.is_watched),
+      Boolean(fromRule?.is_ignored),
+      Boolean(toRule?.is_watched),
+      Boolean(toRule?.is_ignored),
+      fromRule?.label || "",
+      toRule?.label || "",
+    ]);
+    const drawerEl = $("transfer-drawer");
+    if (isBackgroundRefresh && drawerEl.classList.contains("open") && state.activeDrawerSnapshot === snapshot) {
+      return;
+    }
+    const drawerBody = $("drawer-body");
+    const prevScrollTop = isBackgroundRefresh ? drawerBody.scrollTop : 0;
+    state.activeDrawerSnapshot = snapshot;
 
     const typeCls = `badge-${escapeHtml(r.transfer_type || "unknown")}`;
     const watchedHtml = isWatched ? `<span class="badge badge-watched">重点钱包</span>` : "";
@@ -1057,7 +1149,7 @@
         : "";
 
     $("drawer-title").textContent = `${r.token_symbol} 转账详情`;
-    $("drawer-body").innerHTML = `
+    drawerBody.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
         <div><span class="badge ${typeCls}">${escapeHtml(r.transfer_type_zh)}</span>${watchedHtml}${whaleHtml}</div>
         <span class="mono" style="font-size:12px;color:var(--text-muted);">${escapeHtml(r.time_beijing)} (UTC+8)</span>
@@ -1124,7 +1216,10 @@
         <a class="btn btn-sm" href="https://bscscan.com/address/${escapeHtml(r.to_address)}" target="_blank" rel="noopener noreferrer">接收地址</a>
       </div>
     `;
-    $("transfer-drawer").classList.add("open");
+    drawerEl.classList.add("open");
+    if (isBackgroundRefresh) {
+      drawerBody.scrollTop = prevScrollTop;
+    }
   }
 
   function renderRankList(containerId, items) {
@@ -1175,12 +1270,19 @@
   }
 
   async function loadSummary() {
+    if (state.summaryAbort) state.summaryAbort.abort();
+    const ctrl = new AbortController();
+    state.summaryAbort = ctrl;
+    const seq = ++state.summarySeq;
+
     const p = new URLSearchParams({ hours: String(state.summaryHours) });
     if (state.summaryToken) p.set("token", state.summaryToken);
     try {
-      const s = await apiFetch(`/api/summary?${p.toString()}`);
+      const s = await apiFetch(`/api/summary?${p.toString()}`, { signal: ctrl.signal });
+      if (seq !== state.summarySeq) return;
       renderSummary(s);
     } catch (e) {
+      if (e && e.name === "AbortError") return;
       toast(`加载资金汇总失败：${e.message}`, "err");
     }
   }
@@ -1262,8 +1364,9 @@
     return (state.addresses || []).find((r) => r.address.toLowerCase() === low) || null;
   }
 
-  function openAddressModal(addr) {
+  async function openAddressModal(addr) {
     if (!ensureUnlocked()) return;
+    await loadAddresses();
     const existing = findRuleByAddress(addr);
     state.modalAddressTarget = addr;
     $("addr-modal-address").textContent = addr;
@@ -1289,7 +1392,7 @@
 
   async function refreshOpenDrawerIfAny() {
     if (state.activeDrawerTxKey && $("transfer-drawer").classList.contains("open")) {
-      openTransferDrawer(state.activeDrawerTxKey);
+      openTransferDrawer(state.activeDrawerTxKey, true);
     }
   }
 
@@ -1415,14 +1518,14 @@
   function renderDeadLetters(items) {
     state.deadLetters = items;
     const el = $("dead-letter-list");
-    const isEmpty = items.length === 0;
+    const shouldDisable = !state.authConfigured || items.length === 0;
     ["btn-retry-dead", "btn-clear-dead"].forEach((id) => {
       const btn = $(id);
       if (!btn) return;
       if (btn.dataset.busy === "1") {
-        btn.dataset.desiredDisabled = isEmpty ? "1" : "0";
+        btn.dataset.desiredDisabled = shouldDisable ? "1" : "0";
       } else {
-        btn.disabled = isEmpty;
+        btn.disabled = shouldDisable;
       }
     });
     if (!items.length) {
@@ -1474,8 +1577,15 @@
   }
 
   async function loadTransfers(detectNew = false) {
+    if (state.transfersAbort) state.transfersAbort.abort();
+    const ctrl = new AbortController();
+    state.transfersAbort = ctrl;
+    const seq = ++state.transfersSeq;
+
     try {
-      const transfers = await apiFetch(buildTransfersUrl());
+      const transfers = await apiFetch(buildTransfersUrl(), { signal: ctrl.signal });
+      if (seq !== state.transfersSeq) return;
+
       const newKeys = new Set();
       let hasPriorityNew = false;
       if (detectNew && state.initializedFeed) {
@@ -1494,38 +1604,45 @@
       renderTransfers(newKeys);
       await refreshOpenDrawerIfAny();
     } catch (e) {
+      if (e && e.name === "AbortError") return;
       toast(`加载转账记录失败：${e.message}`, "err");
     }
   }
 
   async function refreshAll(silent = false) {
+    if (state.refreshInFlight) return;
+    state.refreshInFlight = true;
+    const needTransfers =
+      state.activeView === "feed" ||
+      (state.activeDrawerTxKey && $("transfer-drawer").classList.contains("open"));
+    const transferSeq = needTransfers ? ++state.transfersSeq : null;
     try {
-      const [overview, tokens, transfers] = await Promise.all([
-        apiFetch("/api/overview"),
-        apiFetch("/api/tokens"),
-        apiFetch(buildTransfersUrl()),
-      ]);
-
-      const newKeys = new Set();
-      let hasPriorityNew = false;
-      if (state.initializedFeed) {
-        for (const r of transfers) {
-          const k = `${r.tx_hash}:${r.log_index}`;
-          if (!state.seenTransferKeys.has(k)) {
-            newKeys.add(k);
-            if (r.is_whale || r.is_watched) hasPriorityNew = true;
-          }
-        }
-        if (newKeys.size > 0) playChime(hasPriorityNew);
-      }
-      state.seenTransferKeys = new Set(transfers.map((r) => `${r.tx_hash}:${r.log_index}`));
-      state.initializedFeed = true;
+      const reqs = [apiFetch("/api/overview"), apiFetch("/api/tokens")];
+      if (needTransfers) reqs.push(apiFetch(buildTransfersUrl()));
+      const [overview, tokens, transfers] = await Promise.all(reqs);
 
       renderTokens(tokens);
       renderOverview(overview);
-      state.transfers = transfers;
-      renderTransfers(newKeys);
-      await refreshOpenDrawerIfAny();
+
+      if (needTransfers && Array.isArray(transfers) && transferSeq === state.transfersSeq) {
+        const newKeys = new Set();
+        let hasPriorityNew = false;
+        if (state.initializedFeed) {
+          for (const r of transfers) {
+            const k = `${r.tx_hash}:${r.log_index}`;
+            if (!state.seenTransferKeys.has(k)) {
+              newKeys.add(k);
+              if (r.is_whale || r.is_watched) hasPriorityNew = true;
+            }
+          }
+          if (newKeys.size > 0) playChime(hasPriorityNew);
+        }
+        state.seenTransferKeys = new Set(transfers.map((r) => `${r.tx_hash}:${r.log_index}`));
+        state.initializedFeed = true;
+        state.transfers = transfers;
+        renderTransfers(newKeys);
+        await refreshOpenDrawerIfAny();
+      }
 
       if (state.activeView === "analytics") {
         loadSummary();
@@ -1537,21 +1654,29 @@
     } catch (e) {
       markSyncError();
       if (!silent) toast(`刷新数据失败：${e.message}`, "err");
+    } finally {
+      state.refreshInFlight = false;
     }
   }
 
-  async function runActiveDiagnostics(silentToast = false) {
+  async function runActiveDiagnostics(silentToast = false, fresh = !silentToast) {
+    if (state.checkInFlight) return;
+    state.checkInFlight = true;
     const btn1 = $("btn-quick-check");
     const btn2 = $("btn-panel-check");
     btn1.disabled = true;
     btn2.disabled = true;
     btn1.textContent = "检测中...";
     try {
-      const resp = await fetch("/api/check");
+      const resp = await fetch(fresh ? "/api/check?fresh=1" : "/api/check");
       const data = await resp.json();
+      if (!data || typeof data.overall_status !== "string") {
+        throw new Error(`检测接口返回异常响应 (HTTP ${resp.status})`);
+      }
       renderCheckReport(data);
       if (!silentToast) {
-        switchView("health");
+        switchView("health", true, true);
+        loadDeadLetters();
         toast(
           data.overall_status === "healthy"
             ? "全链路实时检测通过：一切正常"
@@ -1560,8 +1685,14 @@
         );
       }
     } catch (e) {
-      if (!silentToast) toast(`实时检测失败：${e.message}`, "err");
+      const msg = (e && e.message) || "网络连接失败";
+      $("check-report").innerHTML = `<div class="issue-box"><strong>实时检测失败：</strong>${escapeHtml(msg)}</div>`;
+      if (!silentToast) {
+        switchView("health", true, true);
+        toast(`实时检测失败：${msg}`, "err");
+      }
     } finally {
+      state.checkInFlight = false;
       btn1.disabled = false;
       btn2.disabled = false;
       btn1.textContent = "全链路检测";
@@ -1592,7 +1723,12 @@
       "来源",
       "交易哈希",
     ];
-    const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    // Prevent Excel / Sheets CSV formula injection (=, +, -, @, tab, CR)
+    const esc = (v) => {
+      let s = String(v ?? "");
+      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return `"${s.replace(/"/g, '""')}"`;
+    };
     const lines = [
       header.map(esc).join(","),
       ...rows.map((r) =>
@@ -1626,7 +1762,7 @@
     a.href = url;
     a.download = `bsc_transfers_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.csv`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     toast(`已导出 ${rows.length} 条记录到 CSV`, "ok");
   }
 
@@ -1635,10 +1771,12 @@
   async function togglePause() {
     if (!ensureUnlocked()) return;
     await withButtonBusy($("btn-toggle-pause"), "处理中...", async () => {
-      const ep = state.paused ? "/api/control/resume" : "/api/control/pause";
+      const targetPaused = !state.paused;
+      const ep = targetPaused ? "/api/control/pause" : "/api/control/resume";
       try {
         await apiFetch(ep, { method: "POST" });
-        toast(state.paused ? "已恢复转账提醒通知" : "已暂停转账提醒通知", "ok");
+        state.paused = targetPaused;
+        toast(targetPaused ? "已暂停转账提醒通知" : "已恢复转账提醒通知", "ok");
         await refreshAll(true);
       } catch (e) {
         handleControlError(e);
@@ -1654,6 +1792,7 @@
           method: "POST",
           body: JSON.stringify({ amount: String(amount).trim() }),
         });
+        state.dirtyFields.min = false;
         toast(`已更新全局最低提醒数量为 ${res.min_transfer_amount}`, "ok");
         await refreshAll(true);
       } catch (e) {
@@ -1672,6 +1811,8 @@
           method: "POST",
           body: JSON.stringify({ usd: usd || "0", amount: amount || "0" }),
         });
+        state.dirtyFields.whaleUsd = false;
+        state.dirtyFields.whaleAmt = false;
         toast(
           `大额阈值已更新（USD: ${res.whale_threshold_usd || "关闭"} / 数量: ${res.whale_threshold_amount || "关闭"}）`,
           "ok"
@@ -1717,6 +1858,7 @@
           method: "POST",
           body: JSON.stringify({ hours: hours || "off" }),
         });
+        state.dirtyFields.report = false;
         const list = res.daily_report_hours || [];
         toast(
           list.length
@@ -1852,7 +1994,7 @@
     await withButtonBusy($("btn-retry-dead"), "重发中...", async () => {
       try {
         const res = await apiFetch("/api/control/queue/retry", { method: "POST" });
-        toast(`已将 ${res.retried} 条失败消息重新加入发送队列`, "ok");
+        toast(`已将 ${res.retried} 条失败消息重新加入发送队列（已自动套用当前目标 Chat ID）`, "ok");
         await Promise.all([refreshAll(true), loadDeadLetters()]);
       } catch (e) {
         handleControlError(e);
@@ -1862,10 +2004,10 @@
 
   async function clearDeadLetters() {
     if (!ensureUnlocked()) return;
-    const cnt = state.deadLetters.length;
+    const cnt = state.overview?.stats?.queue?.dead_letter ?? state.deadLetters.length;
     const confirmed = await askConfirm({
       title: "确认清空全部死信消息",
-      desc: `即将永久删除当前死信队列中的 ${cnt} 条失败记录，清空后无法再一键重发。确认继续吗？`,
+      desc: `即将永久删除当前死信队列中的全部 ${cnt} 条失败记录，清空后无法再一键重发。确认继续吗？`,
       okText: "确认清空",
       danger: true,
     });
@@ -1893,14 +2035,31 @@
     toast(e.message || "操作失败", "err");
   }
 
-  function startAutoRefresh() {
-    if (state.refreshTimer) clearInterval(state.refreshTimer);
-    if (state.autoRefresh) {
-      state.refreshTimer = setInterval(() => refreshAll(true), 5000);
+  function stopAutoRefresh() {
+    if (state.refreshTimer) {
+      clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
     }
   }
 
+  function scheduleNextRefresh() {
+    stopAutoRefresh();
+    if (!state.autoRefresh || document.hidden) return;
+    state.refreshTimer = setTimeout(async () => {
+      state.refreshTimer = null;
+      if (!state.autoRefresh || document.hidden) return;
+      await refreshAll(true);
+      scheduleNextRefresh();
+    }, 5000);
+  }
+
+  function startAutoRefresh() {
+    scheduleNextRefresh();
+  }
+
   function applyFeedFilterChange(debounced = false) {
+    state.seenTransferKeys = new Set();
+    state.initializedFeed = false;
     syncFeedFilterControls();
     syncHash(false);
     if (state.searchDebounceTimer) clearTimeout(state.searchDebounceTimer);
@@ -1918,13 +2077,24 @@
 
     window.addEventListener("hashchange", () => applyRouteFromHash(false));
     window.addEventListener("popstate", () => applyRouteFromHash(false));
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        stopAutoRefresh();
+      } else if (state.autoRefresh) {
+        refreshAll(true).finally(() => scheduleNextRefresh());
+      }
+    });
 
     $("btn-refresh").addEventListener("click", () => refreshAll(false));
     $("btn-reconnect-now").addEventListener("click", () => refreshAll(false));
     $("btn-auto-refresh").addEventListener("click", () => {
       state.autoRefresh = !state.autoRefresh;
       $("btn-auto-refresh").textContent = `自动刷新：${state.autoRefresh ? "5s" : "关"}`;
-      startAutoRefresh();
+      if (state.autoRefresh) {
+        startAutoRefresh();
+      } else {
+        stopAutoRefresh();
+      }
     });
     $("btn-sound").addEventListener("click", () => {
       state.soundEnabled = !state.soundEnabled;
@@ -1932,11 +2102,25 @@
       if (state.soundEnabled) playChime(false);
     });
 
-    $("btn-quick-check").addEventListener("click", () => runActiveDiagnostics(false));
-    $("btn-panel-check").addEventListener("click", () => runActiveDiagnostics(false));
+    $("btn-quick-check").addEventListener("click", () => runActiveDiagnostics(false, true));
+    $("btn-panel-check").addEventListener("click", () => runActiveDiagnostics(false, true));
     $("btn-export-csv").addEventListener("click", exportCsv);
     $("btn-retry-dead").addEventListener("click", retryDeadLetters);
     $("btn-clear-dead").addEventListener("click", clearDeadLetters);
+
+    // Dirty-state tracking so 5s background polls never wipe unsaved user edits
+    $("input-min-amount").addEventListener("input", () => {
+      state.dirtyFields.min = true;
+    });
+    $("input-whale-usd").addEventListener("input", () => {
+      state.dirtyFields.whaleUsd = true;
+    });
+    $("input-whale-amount").addEventListener("input", () => {
+      state.dirtyFields.whaleAmt = true;
+    });
+    $("input-report-hours").addEventListener("input", () => {
+      state.dirtyFields.report = true;
+    });
 
     // Analytics period & token filters
     document.querySelectorAll("[data-summary-hours]").forEach((btn) => {
@@ -2167,14 +2351,24 @@
       applyFeedFilterChange(false);
     });
 
-    // Global keyboard shortcuts
+    // Global keyboard shortcuts & keyboard accessibility for transfer rows
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         closeTopmostOverlay();
         return;
       }
       if (
+        (e.key === "Enter" || e.key === " ") &&
+        document.activeElement &&
+        document.activeElement.matches("tr[data-tx-key]")
+      ) {
+        e.preventDefault();
+        openTransferDrawer(document.activeElement.dataset.txKey);
+        return;
+      }
+      if (
         e.key === "/" &&
+        !hasAnyOverlayOpen() &&
         !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)
       ) {
         e.preventDefault();
@@ -2217,6 +2411,8 @@
           if (state.activeView === "analytics" && state.summaryToken) {
             state.feedFilters.token = state.summaryToken;
           }
+          state.seenTransferKeys = new Set();
+          state.initializedFeed = false;
           syncFeedFilterControls();
           switchView("feed", true);
         } else if (action === "remove-token") {
@@ -2243,53 +2439,33 @@
         } else if (action === "delete-address") {
           await deleteAddressRule(addr, actBtn.dataset.label, actBtn);
         } else if (action === "quick-label") {
-          openAddressModal(addr);
-        } else if (action === "quick-watch") {
+          await openAddressModal(addr);
+        } else if (
+          action === "quick-watch" ||
+          action === "quick-unwatch" ||
+          action === "quick-ignore" ||
+          action === "quick-unignore"
+        ) {
+          if (!ensureUnlocked()) return;
+          // Refresh addresses first so we never clobber an existing label added from Telegram or another tab
+          await loadAddresses();
           const existing = findRuleByAddress(addr);
+          const is_watched = action === "quick-watch";
+          const is_ignored = action === "quick-ignore";
+          const msgMap = {
+            "quick-watch": `已将 ${shortAddr(addr)} 加入重点盯盘`,
+            "quick-unwatch": `已取消 ${shortAddr(addr)} 的重点盯盘`,
+            "quick-ignore": `已屏蔽 ${shortAddr(addr)} 的提醒通知`,
+            "quick-unignore": `已恢复 ${shortAddr(addr)} 的提醒通知`,
+          };
           await upsertAddressRule(
             {
               address: addr,
               label: existing?.label || null,
-              is_watched: true,
-              is_ignored: false,
+              is_watched,
+              is_ignored,
             },
-            `已将 ${shortAddr(addr)} 加入重点盯盘`,
-            actBtn
-          );
-        } else if (action === "quick-unwatch") {
-          const existing = findRuleByAddress(addr);
-          await upsertAddressRule(
-            {
-              address: addr,
-              label: existing?.label || null,
-              is_watched: false,
-              is_ignored: false,
-            },
-            `已取消 ${shortAddr(addr)} 的重点盯盘`,
-            actBtn
-          );
-        } else if (action === "quick-ignore") {
-          const existing = findRuleByAddress(addr);
-          await upsertAddressRule(
-            {
-              address: addr,
-              label: existing?.label || null,
-              is_watched: false,
-              is_ignored: true,
-            },
-            `已屏蔽 ${shortAddr(addr)} 的提醒通知`,
-            actBtn
-          );
-        } else if (action === "quick-unignore") {
-          const existing = findRuleByAddress(addr);
-          await upsertAddressRule(
-            {
-              address: addr,
-              label: existing?.label || null,
-              is_watched: false,
-              is_ignored: false,
-            },
-            `已恢复 ${shortAddr(addr)} 的提醒通知`,
+            msgMap[action],
             actBtn
           );
         }
@@ -2306,8 +2482,12 @@
 
   async function init() {
     bindEvents();
-    applyRouteFromHash(true);
-    await Promise.all([refreshAll(true), loadAddresses()]);
+    applyRouteFromHash(true, true);
+    const startupTasks = [refreshAll(true), loadAddresses()];
+    if (state.activeView === "health") {
+      startupTasks.push(runActiveDiagnostics(true, false));
+    }
+    await Promise.all(startupTasks);
     // Re-sync token selects in case route hash specified a token before tokens loaded
     syncFeedFilterControls();
     syncAnalyticsControls();

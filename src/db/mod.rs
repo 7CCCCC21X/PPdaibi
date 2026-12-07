@@ -240,6 +240,13 @@ impl Database {
         }
     }
 
+    pub async fn count_events_by_token(&self) -> Result<HashMap<String, i64>> {
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::count_events_by_token(p).await,
+            DbBackend::Sqlite(p) => sqlite::count_events_by_token(p).await,
+        }
+    }
+
     pub async fn upsert_recent_block(&self, block: &RecentBlockRecord) -> Result<()> {
         match &self.backend {
             DbBackend::Postgres(p) => postgres::upsert_recent_block(p, block).await,
@@ -443,20 +450,74 @@ impl Database {
         }
     }
 
-    pub async fn retry_dead_letter_notifications(&self) -> Result<u64> {
+    pub async fn retry_dead_letter_notifications(
+        &self,
+        default_chat_id: &str,
+        whale_chat_id: Option<&str>,
+    ) -> Result<u64> {
         let now = Utc::now().timestamp();
+        let effective_whale_chat = whale_chat_id.unwrap_or(default_chat_id);
         match &self.backend {
-            DbBackend::Postgres(p) => postgres::retry_dead_letter_notifications(p, now).await,
-            DbBackend::Sqlite(p) => sqlite::retry_dead_letter_notifications(p, now).await,
+            DbBackend::Postgres(p) => {
+                postgres::retry_dead_letter_notifications(
+                    p,
+                    default_chat_id,
+                    effective_whale_chat,
+                    now,
+                )
+                .await
+            }
+            DbBackend::Sqlite(p) => {
+                sqlite::retry_dead_letter_notifications(
+                    p,
+                    default_chat_id,
+                    effective_whale_chat,
+                    now,
+                )
+                .await
+            }
         }
     }
 
     pub async fn prune_old_sent_notifications(&self, older_than_secs: i64) -> Result<u64> {
+        const SENT_PRUNE_BATCH: i64 = 1_000;
         match &self.backend {
             DbBackend::Postgres(p) => {
-                postgres::prune_old_sent_notifications(p, older_than_secs).await
+                postgres::prune_old_sent_notifications(p, older_than_secs, SENT_PRUNE_BATCH).await
             }
-            DbBackend::Sqlite(p) => sqlite::prune_old_sent_notifications(p, older_than_secs).await,
+            DbBackend::Sqlite(p) => {
+                sqlite::prune_old_sent_notifications(p, older_than_secs, SENT_PRUNE_BATCH).await
+            }
+        }
+    }
+
+    pub async fn prune_old_transfer_events(
+        &self,
+        older_than_secs: i64,
+        batch_limit: i64,
+    ) -> Result<u64> {
+        let limit = batch_limit.clamp(1, 50_000);
+        match &self.backend {
+            DbBackend::Postgres(p) => {
+                postgres::prune_old_transfer_events(p, older_than_secs, limit).await
+            }
+            DbBackend::Sqlite(p) => {
+                sqlite::prune_old_transfer_events(p, older_than_secs, limit).await
+            }
+        }
+    }
+
+    pub async fn prune_old_dead_letters(
+        &self,
+        older_than_secs: i64,
+        batch_limit: i64,
+    ) -> Result<u64> {
+        let limit = batch_limit.clamp(1, 50_000);
+        match &self.backend {
+            DbBackend::Postgres(p) => {
+                postgres::prune_old_dead_letters(p, older_than_secs, limit).await
+            }
+            DbBackend::Sqlite(p) => sqlite::prune_old_dead_letters(p, older_than_secs, limit).await,
         }
     }
 
@@ -471,10 +532,15 @@ impl Database {
     pub async fn get_whale_threshold_usd(&self) -> Result<Option<Option<Decimal>>> {
         match self.get_state(STATE_WHALE_THRESHOLD_USD).await? {
             None => Ok(None),
-            Some(v) if v.trim().is_empty() || v.trim() == "0" => Ok(Some(None)),
-            Some(v) => Ok(Some(Some(
-                Decimal::from_str(v.trim()).context("invalid whale_threshold_usd in DB")?,
-            ))),
+            Some(v) if v.trim().is_empty() => Ok(Some(None)),
+            Some(v) => {
+                let d = Decimal::from_str(v.trim()).context("invalid whale_threshold_usd in DB")?;
+                if d <= Decimal::ZERO {
+                    Ok(Some(None))
+                } else {
+                    Ok(Some(Some(d)))
+                }
+            }
         }
     }
 
@@ -489,15 +555,32 @@ impl Database {
     pub async fn get_whale_threshold_amount(&self) -> Result<Option<Option<String>>> {
         match self.get_state(STATE_WHALE_THRESHOLD_AMOUNT).await? {
             None => Ok(None),
-            Some(v) if v.trim().is_empty() || v.trim() == "0" => Ok(Some(None)),
-            Some(v) => Ok(Some(Some(v))),
+            Some(v) => {
+                let t = v.trim();
+                if t.is_empty()
+                    || matches!(crate::math::normalize_decimal_string(t).as_deref(), Ok("0"))
+                {
+                    Ok(Some(None))
+                } else {
+                    Ok(Some(Some(t.to_string())))
+                }
+            }
         }
     }
 
     pub async fn set_whale_threshold_amount(&self, threshold: Option<&str>) -> Result<()> {
         let val = match threshold {
-            Some(s) if !s.trim().is_empty() && s.trim() != "0" => s.trim(),
-            _ => "0",
+            Some(s) => {
+                let t = s.trim();
+                if t.is_empty()
+                    || matches!(crate::math::normalize_decimal_string(t).as_deref(), Ok("0"))
+                {
+                    "0"
+                } else {
+                    t
+                }
+            }
+            None => "0",
         };
         self.set_state(STATE_WHALE_THRESHOLD_AMOUNT, val).await
     }
@@ -642,19 +725,19 @@ impl Database {
                 .as_deref()
                 .and_then(|s| Decimal::from_str(s).ok());
             if let Some(u) = ev_usd {
-                total_usd += u;
+                total_usd = total_usd.saturating_add(u);
             }
             match ev.transfer_type.as_str() {
                 "buy" => {
                     summary.buy_count += 1;
                     if let Some(u) = ev_usd {
-                        buy_usd += u;
+                        buy_usd = buy_usd.saturating_add(u);
                     }
                 }
                 "sell" => {
                     summary.sell_count += 1;
                     if let Some(u) = ev_usd {
-                        sell_usd += u;
+                        sell_usd = sell_usd.saturating_add(u);
                     }
                 }
                 "transfer" => summary.transfer_count += 1,
@@ -670,7 +753,7 @@ impl Database {
                     .or_insert_with(|| (ev.from_address.clone(), 0, Decimal::ZERO, false));
                 entry.1 += 1;
                 if let Some(u) = ev_usd {
-                    entry.2 += u;
+                    entry.2 = entry.2.saturating_add(u);
                     entry.3 = true;
                 }
             }
@@ -682,7 +765,7 @@ impl Database {
                     .or_insert_with(|| (ev.to_address.clone(), 0, Decimal::ZERO, false));
                 entry.1 += 1;
                 if let Some(u) = ev_usd {
-                    entry.2 += u;
+                    entry.2 = entry.2.saturating_add(u);
                     entry.3 = true;
                 }
             }
@@ -728,12 +811,31 @@ impl Database {
     }
 }
 
+/// Escape SQL `LIKE` wildcard characters (`\`, `%`, `_`) so user search input is matched literally.
+pub(crate) fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    out.push('%');
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
 fn ensure_sqlite_parent_dir(url: &str) -> Result<Option<String>> {
     if url.contains(":memory:") {
         return Ok(None);
     }
     let without_scheme = url
         .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:file://"))
+        .or_else(|| url.strip_prefix("sqlite:file:"))
         .or_else(|| url.strip_prefix("sqlite:"))
         .unwrap_or(url);
     let path_str = without_scheme.split('?').next().unwrap_or("");

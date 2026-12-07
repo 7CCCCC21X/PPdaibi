@@ -21,6 +21,11 @@ const RPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const NODE_BASE_COOLDOWN_SECS: u64 = 15;
 const NODE_MAX_COOLDOWN_SECS: u64 = 180;
 const LOGS_NODE_COOLDOWN_SECS: u64 = 60;
+const BATCH_DISABLED_COOLDOWN_SECS: u64 = 300;
+
+fn sanitize_reqwest_err(e: reqwest::Error) -> String {
+    e.without_url().to_string()
+}
 
 #[derive(Debug, Clone)]
 pub struct HttpNodeStatus {
@@ -42,12 +47,13 @@ struct EndpointHealth {
     consecutive_failures: u32,
     cooldown_until: Option<Instant>,
     logs_cooldown_until: Option<Instant>,
+    batch_disabled_until: Option<Instant>,
     last_latency_ms: Option<u64>,
     last_error: Option<String>,
 }
 
 impl HttpEndpoint {
-    fn is_available(&self, for_logs: bool) -> bool {
+    fn is_available(&self, for_logs: bool, for_batch: bool) -> bool {
         let now = Instant::now();
         let st = self.state.read().unwrap();
         if let Some(until) = st.cooldown_until {
@@ -57,6 +63,13 @@ impl HttpEndpoint {
         }
         if for_logs {
             if let Some(until) = st.logs_cooldown_until {
+                if now < until {
+                    return false;
+                }
+            }
+        }
+        if for_batch {
+            if let Some(until) = st.batch_disabled_until {
                 if now < until {
                     return false;
                 }
@@ -73,7 +86,14 @@ impl HttpEndpoint {
         st.last_error = None;
     }
 
-    fn record_failure(&self, err: &str, logs_only: bool) {
+    fn record_batch_unsupported(&self, err: &str) {
+        let mut st = self.state.write().unwrap();
+        st.batch_disabled_until =
+            Some(Instant::now() + Duration::from_secs(BATCH_DISABLED_COOLDOWN_SECS));
+        st.last_error = Some(err.chars().take(180).collect());
+    }
+
+    fn record_failure(&self, err: &str, logs_only: bool, min_cooldown_secs: Option<u64>) {
         let mut st = self.state.write().unwrap();
         st.last_error = Some(err.chars().take(180).collect());
         if logs_only {
@@ -81,9 +101,13 @@ impl HttpEndpoint {
                 Some(Instant::now() + Duration::from_secs(LOGS_NODE_COOLDOWN_SECS));
         } else {
             st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-            if st.consecutive_failures >= 2 {
-                let shift = (st.consecutive_failures - 2).min(4);
-                let secs = (NODE_BASE_COOLDOWN_SECS * (1u64 << shift)).min(NODE_MAX_COOLDOWN_SECS);
+            if st.consecutive_failures >= 2 || min_cooldown_secs.is_some() {
+                let shift = st.consecutive_failures.saturating_sub(2).min(4);
+                let exp_secs =
+                    (NODE_BASE_COOLDOWN_SECS * (1u64 << shift)).min(NODE_MAX_COOLDOWN_SECS);
+                let secs = min_cooldown_secs
+                    .map(|m| m.clamp(5, NODE_MAX_COOLDOWN_SECS).max(exp_secs))
+                    .unwrap_or(exp_secs);
                 st.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
             }
         }
@@ -111,13 +135,6 @@ struct JsonRpcRequest<'a> {
     id: u64,
 }
 
-#[derive(Debug, Deserialize)]
-struct JsonRpcResponse {
-    id: Option<Value>,
-    result: Option<Value>,
-    error: Option<JsonRpcError>,
-}
-
 #[derive(Debug, Deserialize, Clone)]
 pub struct JsonRpcError {
     pub code: i64,
@@ -128,6 +145,11 @@ pub struct JsonRpcError {
 pub enum RpcCallError {
     #[error("RPC range/limit exceeded ({code}): {message}")]
     RangeLimitExceeded { code: i64, message: String },
+    #[error("RPC rate limited: {message}")]
+    RateLimited {
+        retry_after_secs: Option<u64>,
+        message: String,
+    },
     #[error("RPC error ({code}): {message}")]
     JsonRpc { code: i64, message: String },
     #[error("HTTP/transport error: {0}")]
@@ -138,11 +160,29 @@ impl RpcCallError {
     pub fn is_range_or_limit_error(&self) -> bool {
         matches!(self, RpcCallError::RangeLimitExceeded { .. })
     }
+
+    pub fn rate_limit_retry_secs(&self) -> Option<u64> {
+        match self {
+            RpcCallError::RateLimited {
+                retry_after_secs, ..
+            } => Some(retry_after_secs.unwrap_or(15)),
+            _ => None,
+        }
+    }
 }
 
 fn classify_rpc_error(err: JsonRpcError) -> RpcCallError {
     let lower = err.message.to_ascii_lowercase();
-    if err.code == -32005
+    if lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("credits")
+        || lower.contains("compute units")
+    {
+        RpcCallError::RateLimited {
+            retry_after_secs: Some(15),
+            message: format!("({}) {}", err.code, err.message),
+        }
+    } else if err.code == -32005
         || lower.contains("limit exceeded")
         || lower.contains("block range")
         || lower.contains("too many results")
@@ -160,6 +200,41 @@ fn classify_rpc_error(err: JsonRpcError) -> RpcCallError {
             message: err.message,
         }
     }
+}
+
+fn parse_jsonrpc_object(
+    val: Value,
+    expected_id: Option<u64>,
+) -> std::result::Result<(Option<u64>, std::result::Result<Value, RpcCallError>), RpcCallError> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| RpcCallError::Transport("non-object JSON-RPC response".to_string()))?;
+
+    let resp_id = obj.get("id").and_then(|v| v.as_u64());
+    if let (Some(exp), Some(got)) = (expected_id, resp_id) {
+        if exp != got {
+            return Err(RpcCallError::Transport(format!(
+                "JSON-RPC id mismatch (expected {exp}, got {got})"
+            )));
+        }
+    }
+
+    if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
+        let err: JsonRpcError =
+            serde_json::from_value(err_val.clone()).unwrap_or_else(|_| JsonRpcError {
+                code: -32000,
+                message: err_val.to_string(),
+            });
+        return Ok((resp_id, Err(classify_rpc_error(err))));
+    }
+
+    if let Some(result_val) = obj.get("result") {
+        return Ok((resp_id, Ok(result_val.clone())));
+    }
+
+    Err(RpcCallError::Transport(
+        "malformed JSON-RPC response missing both result and error".to_string(),
+    ))
 }
 
 pub struct HttpRpcPool {
@@ -221,11 +296,9 @@ impl HttpRpcPool {
         self.endpoints.iter().map(|e| e.status()).collect()
     }
 
+    /// Matches `status().healthy` so watchdog alerts never flap when cooldowns expire before a real probe succeeds.
     pub fn healthy_count(&self) -> usize {
-        self.endpoints
-            .iter()
-            .filter(|e| e.is_available(false))
-            .count()
+        self.endpoints.iter().filter(|e| e.status().healthy).count()
     }
 
     pub fn total_count(&self) -> usize {
@@ -243,14 +316,14 @@ impl HttpRpcPool {
         self.block_cache.get(&block_number).await
     }
 
-    fn candidate_indices(&self, for_logs: bool) -> Vec<usize> {
+    fn candidate_indices(&self, for_logs: bool, for_batch: bool) -> Vec<usize> {
         let len = self.endpoints.len();
         let start = self.next_index.fetch_add(1, Ordering::Relaxed) % len;
         let mut available = Vec::with_capacity(len);
         let mut fallback = Vec::new();
         for offset in 0..len {
             let idx = (start + offset) % len;
-            if self.endpoints[idx].is_available(for_logs) {
+            if self.endpoints[idx].is_available(for_logs, for_batch) {
                 available.push(idx);
             } else {
                 fallback.push(idx);
@@ -283,12 +356,17 @@ impl HttpRpcPool {
         let resp = req
             .send()
             .await
-            .map_err(|e| RpcCallError::Transport(e.to_string()))?;
+            .map_err(|e| RpcCallError::Transport(sanitize_reqwest_err(e)))?;
 
         let status = resp.status();
         if status.as_u16() == 429 {
-            return Err(RpcCallError::RangeLimitExceeded {
-                code: 429,
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            return Err(RpcCallError::RateLimited {
+                retry_after_secs: retry_after,
                 message: "HTTP 429 Too Many Requests".to_string(),
             });
         }
@@ -296,17 +374,22 @@ impl HttpRpcPool {
             return Err(RpcCallError::Transport(format!("HTTP {status}")));
         }
 
-        let rpc_resp: JsonRpcResponse = resp
-            .json()
-            .await
-            .map_err(|e| RpcCallError::Transport(format!("invalid JSON-RPC response: {e}")))?;
+        let raw_val: Value = resp.json().await.map_err(|e| {
+            RpcCallError::Transport(format!(
+                "invalid JSON-RPC response: {}",
+                sanitize_reqwest_err(e)
+            ))
+        })?;
 
         let elapsed = started.elapsed().as_millis() as u64;
-        if let Some(err) = rpc_resp.error {
-            return Err(classify_rpc_error(err));
+        let (_, outcome) = parse_jsonrpc_object(raw_val, Some(id))?;
+        match outcome {
+            Ok(res) => {
+                ep.record_success(elapsed);
+                Ok(res)
+            }
+            Err(rpc_err) => Err(rpc_err),
         }
-        ep.record_success(elapsed);
-        Ok(rpc_resp.result.unwrap_or(Value::Null))
     }
 
     /// Call a JSON-RPC method with automatic multi-node failover.
@@ -321,21 +404,35 @@ impl HttpRpcPool {
         method: &str,
         params: Value,
         for_logs: bool,
-        timeout_override: Option<Duration>,
+        total_budget: Option<Duration>,
     ) -> std::result::Result<Value, RpcCallError> {
-        let candidates = self.candidate_indices(for_logs);
+        let candidates = self.candidate_indices(for_logs, false);
         let mut last_err = RpcCallError::Transport("no RPC endpoints configured".to_string());
+        let deadline = total_budget.map(|d| Instant::now() + d);
 
-        for idx in candidates {
+        for (pos, idx) in candidates.iter().copied().enumerate() {
             let ep = &self.endpoints[idx];
+            let per_ep_timeout = if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem < Duration::from_millis(60) {
+                    break;
+                }
+                let remaining_nodes = (candidates.len() - pos).max(1) as u32;
+                let share = rem / remaining_nodes;
+                Some(share.max(Duration::from_millis(250)).min(rem))
+            } else {
+                None
+            };
+
             match self
-                .call_single_endpoint(ep, method, params.clone(), timeout_override)
+                .call_single_endpoint(ep, method, params.clone(), per_ep_timeout)
                 .await
             {
                 Ok(val) => return Ok(val),
                 Err(e) => {
                     let logs_only = for_logs && e.is_range_or_limit_error();
-                    ep.record_failure(&e.to_string(), logs_only);
+                    let min_cd = e.rate_limit_retry_secs();
+                    ep.record_failure(&e.to_string(), logs_only, min_cd);
                     warn!(
                         endpoint = %ep.url_redacted,
                         method,
@@ -354,16 +451,29 @@ impl HttpRpcPool {
     pub async fn batch_call(
         &self,
         calls: &[(&str, Value)],
-        timeout_override: Option<Duration>,
+        total_budget: Option<Duration>,
     ) -> Result<Vec<std::result::Result<Value, String>>> {
         if calls.is_empty() {
             return Ok(Vec::new());
         }
-        let candidates = self.candidate_indices(false);
+        let candidates = self.candidate_indices(false, true);
         let mut last_err = anyhow!("no RPC endpoints configured");
+        let deadline = total_budget.map(|d| Instant::now() + d);
 
-        for idx in candidates {
+        for (pos, idx) in candidates.iter().copied().enumerate() {
             let ep = &self.endpoints[idx];
+            let per_ep_timeout = if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem < Duration::from_millis(80) {
+                    break;
+                }
+                let remaining_nodes = (candidates.len() - pos).max(1) as u32;
+                let share = rem / remaining_nodes;
+                Some(share.max(Duration::from_millis(300)).min(rem))
+            } else {
+                None
+            };
+
             let base_id = self.req_id.fetch_add(calls.len() as u64, Ordering::Relaxed);
             let payload: Vec<JsonRpcRequest<'_>> = calls
                 .iter()
@@ -378,51 +488,84 @@ impl HttpRpcPool {
 
             let started = Instant::now();
             let mut req = self.client.post(&ep.url).json(&payload);
-            if let Some(t) = timeout_override {
+            if let Some(t) = per_ep_timeout {
                 req = req.timeout(t);
             }
             match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    match resp.json::<Vec<JsonRpcResponse>>().await {
-                        Ok(responses) => {
-                            let elapsed = started.elapsed().as_millis() as u64;
-                            ep.record_success(elapsed);
-                            let mut aligned: Vec<std::result::Result<Value, String>> = (0..calls
-                                .len())
-                                .map(|_| Err("missing batch response item".to_string()))
-                                .collect();
-                            for item in responses {
-                                if let Some(id_val) = item.id.and_then(|v| v.as_u64()) {
-                                    if id_val >= base_id && (id_val - base_id) < calls.len() as u64
-                                    {
-                                        let slot = (id_val - base_id) as usize;
-                                        aligned[slot] = match item.error {
-                                            Some(err) => Err(format!(
-                                                "RPC error ({}): {}",
-                                                err.code, err.message
-                                            )),
-                                            None => Ok(item.result.unwrap_or(Value::Null)),
-                                        };
-                                    }
+                Ok(resp) if resp.status().as_u16() == 429 => {
+                    let retry_after = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(15);
+                    let msg = "HTTP 429 Too Many Requests".to_string();
+                    ep.record_failure(&msg, false, Some(retry_after));
+                    last_err = anyhow!(msg);
+                }
+                Ok(resp) if resp.status().as_u16() == 400 => {
+                    // Many public BSC gateways reject JSON-RPC batch arrays with HTTP 400;
+                    // disable batching for this node without poisoning single-call health.
+                    let msg = "HTTP 400 (batch RPC unsupported)".to_string();
+                    ep.record_batch_unsupported(&msg);
+                    last_err = anyhow!(msg);
+                }
+                Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                    Ok(Value::Array(items)) if !items.is_empty() => {
+                        let elapsed = started.elapsed().as_millis() as u64;
+                        let mut aligned: Vec<std::result::Result<Value, String>> = (0..calls.len())
+                            .map(|_| Err("missing batch response item".to_string()))
+                            .collect();
+                        let mut any_ok = false;
+                        let mut matched = 0usize;
+                        for raw_item in items {
+                            if let Ok((Some(id_val), outcome)) =
+                                parse_jsonrpc_object(raw_item, None)
+                            {
+                                if id_val >= base_id && (id_val - base_id) < calls.len() as u64 {
+                                    let slot = (id_val - base_id) as usize;
+                                    matched += 1;
+                                    aligned[slot] = match outcome {
+                                        Ok(v) => {
+                                            any_ok = true;
+                                            Ok(v)
+                                        }
+                                        Err(err) => Err(err.to_string()),
+                                    };
                                 }
                             }
-                            return Ok(aligned);
                         }
-                        Err(e) => {
-                            let msg = format!("batch JSON decode error: {e}");
-                            ep.record_failure(&msg, false);
+                        if matched == 0 || !any_ok {
+                            let msg = aligned
+                                .iter()
+                                .find_map(|r| r.as_ref().err().cloned())
+                                .unwrap_or_else(|| "all batch items failed".to_string());
+                            ep.record_failure(&msg, false, None);
                             last_err = anyhow!(msg);
+                            continue;
                         }
+                        ep.record_success(elapsed);
+                        return Ok(aligned);
                     }
-                }
+                    Ok(_) => {
+                        let msg = "endpoint returned non-array or empty batch response".to_string();
+                        ep.record_batch_unsupported(&msg);
+                        last_err = anyhow!(msg);
+                    }
+                    Err(e) => {
+                        let msg = format!("batch JSON decode error: {}", sanitize_reqwest_err(e));
+                        ep.record_failure(&msg, false, None);
+                        last_err = anyhow!(msg);
+                    }
+                },
                 Ok(resp) => {
                     let msg = format!("HTTP {}", resp.status());
-                    ep.record_failure(&msg, false);
+                    ep.record_failure(&msg, false, None);
                     last_err = anyhow!(msg);
                 }
                 Err(e) => {
-                    let msg = e.to_string();
-                    ep.record_failure(&msg, false);
+                    let msg = sanitize_reqwest_err(e);
+                    ep.record_failure(&msg, false, None);
                     last_err = anyhow!(msg);
                 }
             }
@@ -512,7 +655,9 @@ impl HttpRpcPool {
             )
             .await
             .map_err(|e| anyhow!("{e}"))?;
-        let code = val.as_str().unwrap_or("0x");
+        let code = val
+            .as_str()
+            .ok_or_else(|| anyhow!("eth_getCode returned non-string"))?;
         let is_c = code.len() > 2 && code != "0x0";
         self.contract_cache.insert(address, is_c).await;
         Ok(is_c)
@@ -563,7 +708,7 @@ impl HttpRpcPool {
             ),
         ];
 
-        let results = match self.batch_call(&calls, None).await {
+        let mut results = match self.batch_call(&calls, None).await {
             Ok(r) => r,
             Err(_) => {
                 // Fallback to individual calls if an RPC disables JSON-RPC batching
@@ -575,11 +720,27 @@ impl HttpRpcPool {
             }
         };
 
-        let code = results[0]
-            .as_ref()
-            .ok()
+        // If eth_getCode failed inside the batch, retry via single-call failover before deciding bytecode absence
+        if results.first().is_none_or(|r| r.is_err()) {
+            let single = self
+                .call(calls[0].0, calls[0].1.clone())
+                .await
+                .map_err(|e| e.to_string());
+            if !results.is_empty() {
+                results[0] = single;
+            }
+        }
+
+        let code = results
+            .first()
+            .and_then(|r| r.as_ref().ok())
             .and_then(|v| v.as_str())
-            .unwrap_or("0x");
+            .ok_or_else(|| {
+                anyhow!(
+                    "failed to query contract bytecode for {}",
+                    address_checksum(address)
+                )
+            })?;
         if code == "0x" || code.len() <= 2 {
             bail!(
                 "address {} has no contract bytecode on BSC",
@@ -587,23 +748,29 @@ impl HttpRpcPool {
             );
         }
 
-        let name = results[1]
-            .as_ref()
-            .ok()
+        let name: String = results
+            .get(1)
+            .and_then(|r| r.as_ref().ok())
             .and_then(|v| v.as_str())
             .and_then(|s| decode_abi_string(s).ok())
-            .unwrap_or_else(|| "Unknown Token".to_string());
+            .unwrap_or_else(|| "Unknown Token".to_string())
+            .chars()
+            .take(64)
+            .collect();
 
-        let symbol = results[2]
-            .as_ref()
-            .ok()
+        let symbol: String = results
+            .get(2)
+            .and_then(|r| r.as_ref().ok())
             .and_then(|v| v.as_str())
             .and_then(|s| decode_abi_string(s).ok())
-            .unwrap_or_else(|| "UNKNOWN".to_string());
+            .unwrap_or_else(|| "UNKNOWN".to_string())
+            .chars()
+            .take(24)
+            .collect();
 
-        let decimals = results[3]
-            .as_ref()
-            .ok()
+        let decimals = results
+            .get(3)
+            .and_then(|r| r.as_ref().ok())
             .and_then(|v| v.as_str())
             .and_then(|s| decode_abi_u8(s).ok())
             .ok_or_else(|| {
@@ -653,7 +820,7 @@ impl HttpRpcPool {
         let mut chunk_size = initial_chunk_size.max(1);
 
         while cursor <= to_block {
-            let end = (cursor + chunk_size - 1).min(to_block);
+            let end = cursor.saturating_add(chunk_size - 1).min(to_block);
             let filter = json!([{
                 "address": addr_param,
                 "topics": [topic0],
@@ -676,17 +843,23 @@ impl HttpRpcPool {
                             all_logs.push(parsed);
                         }
                     }
-                    cursor = end + 1;
+                    if end == u64::MAX {
+                        break;
+                    }
+                    cursor = end.saturating_add(1);
                     // Slowly recover chunk size after successes
                     if chunk_size < initial_chunk_size {
-                        chunk_size = (chunk_size * 2).min(initial_chunk_size);
+                        chunk_size = chunk_size.saturating_mul(2).min(initial_chunk_size);
                     }
                 }
                 Err(e) if e.is_range_or_limit_error() && end > cursor => {
-                    let next_chunk = (chunk_size / 2).max(1);
+                    // Halve the ACTUAL queried block span so small spans shrink immediately on first split
+                    let actual_span = end.saturating_sub(cursor).saturating_add(1);
+                    let next_chunk = (actual_span / 2).max(1);
                     debug!(
                         cursor,
                         end,
+                        actual_span,
                         old_chunk = chunk_size,
                         new_chunk = next_chunk,
                         error = %e,

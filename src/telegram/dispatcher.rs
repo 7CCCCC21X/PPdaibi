@@ -1,6 +1,7 @@
 use crate::db::Database;
 use crate::telegram::{TelegramClient, TelegramSendOutcome};
 use chrono::Utc;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
@@ -10,6 +11,7 @@ const LEASE_DURATION_SECS: i64 = 45;
 const LEASE_RECOVERY_INTERVAL: Duration = Duration::from_secs(15);
 const SENT_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 const SENT_RETENTION_SECS: i64 = 30 * 86_400;
+const MAX_CHAT_BACKOFF_SECS: u64 = 300;
 
 pub struct NotificationDispatcher {
     db: Database,
@@ -54,7 +56,7 @@ impl NotificationDispatcher {
         self.recover_leases().await;
 
         let mut last_sent_at: Option<Instant> = None;
-        let mut global_backoff_until: Option<Instant> = None;
+        let mut chat_backoff_until: HashMap<String, Instant> = HashMap::new();
         let mut last_lease_recovery = Instant::now();
         let mut last_prune = Instant::now();
 
@@ -71,26 +73,21 @@ impl NotificationDispatcher {
 
             if last_prune.elapsed() >= SENT_PRUNE_INTERVAL {
                 let cutoff = Utc::now().timestamp() - SENT_RETENTION_SECS;
-                if let Ok(pruned) = self.db.prune_old_sent_notifications(cutoff).await {
-                    if pruned > 0 {
+                match self.db.prune_old_sent_notifications(cutoff).await {
+                    Ok(pruned) if pruned > 0 => {
                         debug!(pruned, "Pruned old sent notifications from outbox");
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(error = %e, "Failed pruning old sent notifications");
                     }
                 }
                 last_prune = Instant::now();
             }
 
-            // Respect global Telegram 429 Retry-After pause
-            if let Some(until) = global_backoff_until {
-                let now_inst = Instant::now();
-                if now_inst < until {
-                    let wait = until - now_inst;
-                    if self.sleep_or_shutdown(wait).await {
-                        break;
-                    }
-                    continue;
-                }
-                global_backoff_until = None;
-            }
+            // Drop expired per-chat 429 cooldowns
+            let now_inst = Instant::now();
+            chat_backoff_until.retain(|_, until| *until > now_inst);
 
             // Enforce minimum pacing interval between sends
             if let Some(last) = last_sent_at {
@@ -131,6 +128,30 @@ impl NotificationDispatcher {
                 }
             };
 
+            // Respect per-chat 429 Retry-After without blocking notifications to other chat_ids
+            if let Some(&until) = chat_backoff_until.get(&item.chat_id) {
+                let now_check = Instant::now();
+                if now_check < until {
+                    let remaining_secs = (until - now_check).as_secs().max(1);
+                    let next_at = Utc::now().timestamp() + remaining_secs as i64;
+                    if let Err(e) = self
+                        .db
+                        .reschedule_notification(
+                            item.id,
+                            next_at,
+                            &format!("deferred during per-chat 429 cooldown ({remaining_secs}s)"),
+                            false,
+                            false,
+                        )
+                        .await
+                    {
+                        error!(id = item.id, error = %e, "Failed deferring notification during per-chat 429 cooldown");
+                    }
+                    continue;
+                }
+                chat_backoff_until.remove(&item.chat_id);
+            }
+
             let outcome = self.tg.send_html(&item.chat_id, &item.message_html).await;
             last_sent_at = Some(Instant::now());
 
@@ -146,15 +167,22 @@ impl NotificationDispatcher {
                     retry_after_secs,
                     description,
                 } => {
-                    let wait_secs = retry_after_secs.saturating_add(1);
+                    let wait_secs = retry_after_secs
+                        .clamp(1, MAX_CHAT_BACKOFF_SECS)
+                        .saturating_add(1);
                     warn!(
                         id = item.id,
+                        chat_id = %item.chat_id,
                         dedupe_key = %item.dedupe_key,
                         retry_after_secs,
+                        wait_secs,
                         description = %description,
-                        "Telegram API 429 rate limited; pausing dispatcher and re-queuing without losing message"
+                        "Telegram API 429 rate limited; backing off chat and re-queuing without losing message"
                     );
-                    global_backoff_until = Some(Instant::now() + Duration::from_secs(wait_secs));
+                    chat_backoff_until.insert(
+                        item.chat_id.clone(),
+                        Instant::now() + Duration::from_secs(wait_secs),
+                    );
                     let next_at = Utc::now().timestamp() + wait_secs as i64;
                     if let Err(e) = self
                         .db
@@ -177,7 +205,9 @@ impl NotificationDispatcher {
                         error = %err,
                         "Permanent Telegram error; moving notification to dead_letter"
                     );
-                    let _ = self.db.mark_notification_dead_letter(item.id, &err).await;
+                    if let Err(e) = self.db.mark_notification_dead_letter(item.id, &err).await {
+                        error!(id = item.id, error = %e, "Failed marking notification dead_letter in DB");
+                    }
                     let _ = self.db.increment_stat("notifications_failed", 1).await;
                     let _ = self.db.increment_stat("notifications_dead_letter", 1).await;
                 }
@@ -191,7 +221,9 @@ impl NotificationDispatcher {
                             error = %err,
                             "Notification exhausted max retries; moving to dead_letter"
                         );
-                        let _ = self.db.mark_notification_dead_letter(item.id, &err).await;
+                        if let Err(e) = self.db.mark_notification_dead_letter(item.id, &err).await {
+                            error!(id = item.id, error = %e, "Failed marking notification dead_letter in DB");
+                        }
                         let _ = self.db.increment_stat("notifications_dead_letter", 1).await;
                     } else {
                         let backoff_secs = compute_backoff_secs(item.attempt_count);
@@ -204,10 +236,13 @@ impl NotificationDispatcher {
                             "Retryable Telegram send failure; rescheduling"
                         );
                         let next_at = Utc::now().timestamp() + backoff_secs;
-                        let _ = self
+                        if let Err(e) = self
                             .db
                             .reschedule_notification(item.id, next_at, &err, true, false)
-                            .await;
+                            .await
+                        {
+                            error!(id = item.id, error = %e, "Failed rescheduling retryable notification");
+                        }
                     }
                 }
                 TelegramSendOutcome::AmbiguousTransportError(err) => {
@@ -223,10 +258,13 @@ impl NotificationDispatcher {
                             "Ambiguous Telegram send outcome (timeout/reset); rescheduling under at-least-once policy"
                         );
                         let next_at = Utc::now().timestamp() + backoff_secs;
-                        let _ = self
+                        if let Err(e) = self
                             .db
                             .reschedule_notification(item.id, next_at, &err, true, true)
-                            .await;
+                            .await
+                        {
+                            error!(id = item.id, error = %e, "Failed rescheduling ambiguous notification");
+                        }
                     } else {
                         error!(
                             id = item.id,
@@ -235,7 +273,9 @@ impl NotificationDispatcher {
                             error = %err,
                             "Ambiguous Telegram send moved to dead_letter per retry policy"
                         );
-                        let _ = self.db.mark_notification_dead_letter(item.id, &err).await;
+                        if let Err(e) = self.db.mark_notification_dead_letter(item.id, &err).await {
+                            error!(id = item.id, error = %e, "Failed marking ambiguous notification dead_letter in DB");
+                        }
                         let _ = self.db.increment_stat("notifications_dead_letter", 1).await;
                     }
                 }

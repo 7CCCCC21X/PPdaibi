@@ -178,6 +178,77 @@ pub fn parse_decimal_to_u256(input: &str, decimals: u8) -> Result<U256> {
         .context("total amount overflows U256")
 }
 
+/// Parse a decimal threshold into raw `U256` units for comparison against on-chain integer
+/// amounts (`amount < threshold` / `amount >= threshold`). When the threshold has more non-zero
+/// fractional digits than `decimals` (e.g. global threshold `100.5` applied to a 0-decimal token),
+/// rounds **up** by 1 raw unit so comparisons remain mathematically exact (`amount < 100.5 <=> amount < 101`).
+pub fn parse_decimal_threshold_ceil_u256(input: &str, decimals: u8) -> Result<U256> {
+    let cleaned: String = input
+        .trim()
+        .chars()
+        .filter(|&c| c != ',' && c != '_')
+        .collect();
+    if cleaned.is_empty() {
+        bail!("empty decimal threshold");
+    }
+    if cleaned.starts_with('-') {
+        bail!("negative threshold is not allowed");
+    }
+    let cleaned = cleaned.strip_prefix('+').unwrap_or(&cleaned);
+    let mut parts = cleaned.split('.');
+    let int_part = parts.next().unwrap_or("");
+    let frac_part = parts.next();
+    if parts.next().is_some() {
+        bail!("invalid decimal format: multiple decimal points");
+    }
+    if int_part.is_empty() && frac_part.map(|f| f.is_empty()).unwrap_or(true) {
+        bail!("invalid decimal format: no digits");
+    }
+    if !int_part.chars().all(|c| c.is_ascii_digit()) {
+        bail!("invalid integer digits in threshold");
+    }
+    let frac_str = frac_part.unwrap_or("");
+    if !frac_str.chars().all(|c| c.is_ascii_digit()) {
+        bail!("invalid fractional digits in threshold");
+    }
+
+    let frac_trimmed = frac_str.trim_end_matches('0');
+    let dec_usize = usize::from(decimals);
+
+    let int_u256 = if int_part.is_empty() {
+        U256::ZERO
+    } else {
+        U256::from_str(int_part).context("integer threshold overflows U256")?
+    };
+    let scale = pow10_u256(decimals)?;
+    let scaled_int = int_u256
+        .checked_mul(scale)
+        .context("scaled threshold overflows U256")?;
+
+    let (keep_frac, has_remainder) = if frac_trimmed.len() > dec_usize {
+        (&frac_trimmed[..dec_usize], true)
+    } else {
+        (frac_trimmed, false)
+    };
+
+    let frac_u256 = if keep_frac.is_empty() {
+        U256::ZERO
+    } else {
+        let padded = format!("{}{}", keep_frac, "0".repeat(dec_usize - keep_frac.len()));
+        U256::from_str(&padded).context("fractional threshold overflows U256")?
+    };
+
+    let mut total = scaled_int
+        .checked_add(frac_u256)
+        .context("total threshold overflows U256")?;
+    if has_remainder {
+        total = total
+            .checked_add(U256::from(1u64))
+            .context("rounded threshold overflows U256")?;
+    }
+    Ok(total)
+}
+
 /// Normalize and validate a non-negative decimal threshold string (e.g. for `/min`).
 pub fn normalize_decimal_string(input: &str) -> Result<String> {
     let cleaned: String = input
@@ -212,6 +283,12 @@ pub fn normalize_decimal_string(input: &str) -> Result<String> {
     let int_norm = int_part.trim_start_matches('0');
     let int_norm = if int_norm.is_empty() { "0" } else { int_norm };
     let frac_norm = frac.trim_end_matches('0');
+    if int_norm.len() > 58 {
+        bail!("integer part exceeds maximum supported 58 digits");
+    }
+    if frac_norm.len() > 36 {
+        bail!("fractional part exceeds maximum supported 36 digits");
+    }
     if frac_norm.is_empty() {
         Ok(int_norm.to_string())
     } else {

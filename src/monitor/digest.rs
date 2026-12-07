@@ -4,7 +4,7 @@ use crate::monitor::MonitorState;
 use crate::telegram::formatter::{beijing_offset, format_period_summary};
 use anyhow::Result;
 use chrono::{Timelike, Utc};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{watch, Notify};
 use tracing::{info, warn};
@@ -21,6 +21,7 @@ pub struct DigestScheduler {
     monitor_state: Arc<MonitorState>,
     wake_dispatcher: Arc<Notify>,
     shutdown_rx: watch::Receiver<bool>,
+    last_enqueued_slot: Mutex<Option<(String, u8)>>,
 }
 
 impl DigestScheduler {
@@ -37,6 +38,7 @@ impl DigestScheduler {
             monitor_state,
             wake_dispatcher,
             shutdown_rx,
+            last_enqueued_slot: Mutex::new(None),
         }
     }
 
@@ -75,8 +77,21 @@ impl DigestScheduler {
         }
 
         let date_str = now_bj.format("%Y-%m-%d").to_string();
+        if self
+            .last_enqueued_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(d, h)| d == &date_str && *h == hour)
+        {
+            return false;
+        }
+
         match self.enqueue_digest_for_slot(&date_str, hour).await {
-            Ok(enqueued) => enqueued,
+            Ok(enqueued) => {
+                *self.last_enqueued_slot.lock().unwrap() = Some((date_str, hour));
+                enqueued
+            }
             Err(e) => {
                 warn!(date = %date_str, hour, error = %e, "Failed generating scheduled digest report");
                 false

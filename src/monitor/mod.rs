@@ -4,7 +4,7 @@ pub mod reconciler;
 use crate::config::Config;
 use crate::db::{Database, InsertTransferOutcome};
 use crate::enrich::EnrichmentService;
-use crate::math::{format_token_amount, parse_decimal_to_u256};
+use crate::math::{format_token_amount, parse_decimal_threshold_ceil_u256};
 use crate::rpc::http::HttpRpcPool;
 use crate::rpc::RpcRuntimeState;
 use crate::telegram::formatter::{format_reorg_alert, format_transfer_alert, TransferAlertView};
@@ -12,9 +12,10 @@ use crate::types::{
     address_checksum, address_key, parse_address, AddressRule, EventSource, MonitoredToken,
     NewTransferEvent, ParsedTransferLog, TransferType, ALL_TRANSFER_TYPES,
 };
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, U256};
 use anyhow::{bail, Result};
 use chrono::Utc;
+use futures_util::stream::{self, StreamExt};
 use moka::future::Cache;
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -22,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch, Notify, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
 use tracing::{debug, error, info, warn};
 
 const PRIORITY_NORMAL_TRANSFER: i16 = 0;
@@ -31,6 +32,7 @@ const PRIORITY_WHALE_CHANNEL: i16 = 8;
 const PRIORITY_REORG_ALERT: i16 = 10;
 const MAX_CONCURRENT_EVENT_WORKERS: usize = 8;
 pub const MAX_MANUAL_BACKFILL_BLOCKS: u64 = 10_000;
+pub const BACKFILL_IN_PROGRESS_ERR: &str = "已有历史回补任务正在执行，请等待当前回补完成后再试";
 
 /// Live runtime settings stored in `MonitorState` and backed by `system_state`.
 #[derive(Debug, Clone)]
@@ -291,6 +293,8 @@ pub struct EventProcessor {
     reconcile_notify: Arc<Notify>,
     /// Bounded hot deduplication cache keyed by (tx_hash, log_index, block_hash)
     seen_cache: Cache<(B256, u32, B256), ()>,
+    /// Prevents concurrent manual backfill jobs from overwhelming RPC nodes & SQLite
+    backfill_lock: Mutex<()>,
 }
 
 impl EventProcessor {
@@ -319,6 +323,7 @@ impl EventProcessor {
             wake_dispatcher,
             reconcile_notify,
             seen_cache,
+            backfill_lock: Mutex::new(()),
         })
     }
 
@@ -437,7 +442,8 @@ impl EventProcessor {
             .min_transfer_amount
             .clone()
             .unwrap_or_else(|| self.monitor_state.min_transfer_amount());
-        let below_min = match parse_decimal_to_u256(&effective_min_str, token.decimals) {
+        let below_min = match parse_decimal_threshold_ceil_u256(&effective_min_str, token.decimals)
+        {
             Ok(min_raw) => log.amount < min_raw,
             Err(_) => false,
         };
@@ -492,17 +498,19 @@ impl EventProcessor {
         // 7. Apply transfer-type notification filter (watched wallets bypass type filter too)
         let type_allowed = is_watched || self.monitor_state.is_type_enabled(transfer_type);
         let should_notify = !suppress_telegram && !paused && pre_eligible && type_allowed;
+        let filtered_out = !pre_eligible || !type_allowed || (paused && !suppress_telegram);
 
         // 8. Determine whale / large-transfer badge using live dynamic thresholds
         let whale_usd_thresh = self.monitor_state.whale_threshold_usd();
         let whale_amt_thresh = self.monitor_state.whale_threshold_amount();
         let is_whale_usd = match (usd_value, whale_usd_thresh) {
-            (Some(usd), Some(thresh)) => usd >= thresh,
+            (Some(usd), Some(thresh)) if thresh > Decimal::ZERO => usd >= thresh,
             _ => false,
         };
         let is_whale_amount = whale_amt_thresh
             .as_deref()
-            .and_then(|s| parse_decimal_to_u256(s, token.decimals).ok())
+            .and_then(|s| parse_decimal_threshold_ceil_u256(s, token.decimals).ok())
+            .filter(|thresh| *thresh > U256::ZERO)
             .map(|thresh| log.amount >= thresh)
             .unwrap_or(false);
         let is_whale = is_whale_usd || is_whale_amount;
@@ -529,7 +537,7 @@ impl EventProcessor {
             detect_latency_ms,
             source: log.source.as_str().to_string(),
             notified: should_notify,
-            filtered_out: !should_notify,
+            filtered_out,
             created_at: now_secs,
         };
 
@@ -631,7 +639,7 @@ impl EventProcessor {
                     let _ = self.db.increment_stat("events_filtered_min", 1).await;
                 } else if !type_allowed {
                     let _ = self.db.increment_stat("events_filtered_type", 1).await;
-                } else if paused {
+                } else if paused && !suppress_telegram {
                     let _ = self.db.increment_stat("events_filtered_paused", 1).await;
                 } else if should_notify {
                     let _ = self.db.increment_stat("events_notified", 1).await;
@@ -694,6 +702,11 @@ impl EventProcessor {
         block_count: u64,
         notify: bool,
     ) -> Result<BackfillReport> {
+        let _backfill_guard = self
+            .backfill_lock
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!(BACKFILL_IN_PROGRESS_ERR))?;
+
         let clamped = block_count.clamp(1, MAX_MANUAL_BACKFILL_BLOCKS);
         let targets = if tokens.is_empty() {
             self.monitor_state.active_addresses()
@@ -706,7 +719,11 @@ impl EventProcessor {
 
         let to_block = self.http_pool.get_block_number().await?;
         self.rpc_state.update_latest_chain_block(to_block);
-        let from_block = to_block.saturating_sub(clamped - 1).max(1);
+        let from_block = if to_block == 0 {
+            0
+        } else {
+            to_block.saturating_sub(clamped - 1).max(1)
+        };
 
         let window_size = self.cfg.backfill_chunk_size.saturating_mul(5).max(50);
         let mut cursor = from_block;
@@ -714,16 +731,23 @@ impl EventProcessor {
         let mut inserted_events = 0usize;
 
         while cursor <= to_block {
-            let window_end = (cursor + window_size - 1).min(to_block);
+            let window_end = cursor
+                .saturating_add(window_size.saturating_sub(1))
+                .min(to_block);
             let logs = self
                 .http_pool
                 .get_transfer_logs_range(&targets, cursor, window_end, self.cfg.backfill_chunk_size)
                 .await?;
             scanned_logs += logs.len();
-            for log in logs {
-                if self.process_log_with_options(log, !notify).await {
-                    inserted_events += 1;
-                }
+            let inserted_in_window = stream::iter(logs)
+                .map(|log| self.process_log_with_options(log, !notify))
+                .buffer_unordered(MAX_CONCURRENT_EVENT_WORKERS)
+                .filter(|inserted| std::future::ready(*inserted))
+                .count()
+                .await;
+            inserted_events += inserted_in_window;
+            if window_end == u64::MAX {
+                break;
             }
             cursor = window_end + 1;
         }

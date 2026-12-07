@@ -279,7 +279,7 @@ pub async fn run_active_check(
     let now_secs = Utc::now().timestamp();
     let ws_last_message_age_secs = snap
         .last_ws_message_at
-        .map(|ts| now_secs.saturating_sub(ts) as u64);
+        .map(|ts| now_secs.saturating_sub(ts).max(0) as u64);
 
     if snap.ws_enabled && !snap.ws_connected {
         issues.push(format!(
@@ -435,11 +435,16 @@ pub async fn run_active_check(
 }
 
 pub fn build_health_router(state: HealthState) -> Router {
+    let web_runtime = Arc::new(crate::web::WebRuntime::new());
     Router::new()
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
         .route("/check", get(check_handler))
         .merge(crate::web::build_web_routes())
+        .layer(axum::Extension(web_runtime))
+        .layer(axum::middleware::from_fn(
+            crate::web::security_headers_middleware,
+        ))
         .with_state(state)
 }
 
@@ -516,23 +521,25 @@ async fn check_handler(State(st): State<HealthState>) -> (StatusCode, Json<Activ
     (code, Json(report))
 }
 
-pub async fn run_health_server(
-    port: u16,
+pub async fn bind_health_listener(port: u16) -> anyhow::Result<tokio::net::TcpListener> {
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed binding healthcheck HTTP server on {addr}: {e}"))?;
+    Ok(listener)
+}
+
+pub async fn serve_health_server(
+    listener: tokio::net::TcpListener,
     state: HealthState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let app = build_health_router(state);
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            error!(%addr, error = %e, "Failed binding healthcheck HTTP server");
-            return;
-        }
-    };
-
-    info!(%addr, "Healthcheck HTTP server listening (/health, /ready, /check)");
+    let local_addr = listener.local_addr().ok();
+    info!(
+        addr = ?local_addr,
+        "Healthcheck HTTP server listening (/health, /ready, /check, /)"
+    );
 
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         while !*shutdown_rx.borrow() {
@@ -545,6 +552,15 @@ pub async fn run_health_server(
 
     if let Err(e) = server.await {
         error!(error = %e, "Healthcheck HTTP server exited with error");
+    }
+}
+
+pub async fn run_health_server(port: u16, state: HealthState, shutdown_rx: watch::Receiver<bool>) {
+    match bind_health_listener(port).await {
+        Ok(listener) => serve_health_server(listener, state, shutdown_rx).await,
+        Err(e) => {
+            error!(port, error = %e, "Failed binding healthcheck HTTP server");
+        }
     }
 }
 

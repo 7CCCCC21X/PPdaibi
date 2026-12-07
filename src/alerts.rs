@@ -3,7 +3,7 @@ use crate::db::Database;
 use crate::rpc::http::HttpRpcPool;
 use crate::rpc::RpcRuntimeState;
 use crate::telegram::formatter::{escape_html, format_beijing_time};
-use crate::telegram::TelegramClient;
+use crate::telegram::{TelegramClient, TelegramSendOutcome};
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,7 @@ const PRIORITY_OPS_ALERT: i16 = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AlertKind {
     RpcUnhealthy,
+    RpcAllDown,
     WsDisconnectedLong,
     SyncLag,
     DatabaseError,
@@ -25,7 +26,8 @@ pub enum AlertKind {
 impl AlertKind {
     pub fn title_zh(&self) -> &'static str {
         match self {
-            AlertKind::RpcUnhealthy => "RPC 节点异常",
+            AlertKind::RpcUnhealthy => "部分 RPC 节点异常",
+            AlertKind::RpcAllDown => "全部 RPC 节点不可用",
             AlertKind::WsDisconnectedLong => "WebSocket 长时间断开",
             AlertKind::SyncLag => "区块同步落后",
             AlertKind::DatabaseError => "数据库异常",
@@ -34,8 +36,13 @@ impl AlertKind {
     }
 }
 
+struct ActiveFault {
+    started_at: Instant,
+    notified: bool,
+}
+
 struct AlertState {
-    active_faults: HashMap<AlertKind, Instant>,
+    active_faults: HashMap<AlertKind, ActiveFault>,
     last_sent: HashMap<AlertKind, Instant>,
     last_recovery_sent: HashMap<AlertKind, Instant>,
 }
@@ -76,12 +83,16 @@ impl AlertManager {
         let should_send = {
             let mut st = self.state.lock().unwrap();
             let now = Instant::now();
-            st.active_faults.entry(kind).or_insert(now);
             let allowed = match st.last_sent.get(&kind) {
                 None => true,
                 Some(&prev) => now.saturating_duration_since(prev) >= self.cooldown,
             };
+            let entry = st.active_faults.entry(kind).or_insert(ActiveFault {
+                started_at: now,
+                notified: false,
+            });
             if allowed {
+                entry.notified = true;
                 st.last_sent.insert(kind, now);
             }
             allowed
@@ -103,22 +114,36 @@ impl AlertManager {
         );
 
         warn!(kind = ?kind, detail, "Dispatching rate-limited operational anomaly alert");
-        self.dispatch_alert(kind, "anomaly", now_ts, &html).await;
+        let sent_ok = self.dispatch_alert(kind, "anomaly", now_ts, &html).await;
+        if !sent_ok {
+            // Allow retry on next cycle if direct emergency delivery failed
+            let mut st = self.state.lock().unwrap();
+            st.last_sent.remove(&kind);
+            if let Some(f) = st.active_faults.get_mut(&kind) {
+                f.notified = false;
+            }
+        }
     }
 
-    /// Mark an anomaly as resolved; sends a recovery notice only if the fault was previously active.
+    /// Mark an anomaly as resolved; sends a recovery notice only if the fault was actually notified.
     pub async fn report_recovered(&self, kind: AlertKind, detail: &str) {
         let fault_duration = {
             let mut st = self.state.lock().unwrap();
-            let Some(started) = st.active_faults.remove(&kind) else {
+            let Some(fault) = st.active_faults.get(&kind) else {
                 return;
             };
+            if !fault.notified {
+                st.active_faults.remove(&kind);
+                return;
+            }
             let now = Instant::now();
             if let Some(&prev_rec) = st.last_recovery_sent.get(&kind) {
                 if now.saturating_duration_since(prev_rec) < Duration::from_secs(60) {
+                    st.active_faults.remove(&kind);
                     return;
                 }
             }
+            let started = st.active_faults.remove(&kind).unwrap().started_at;
             st.last_recovery_sent.insert(kind, now);
             now.saturating_duration_since(started)
         };
@@ -137,15 +162,20 @@ impl AlertManager {
         );
 
         info!(kind = ?kind, duration_secs = fault_duration.as_secs(), "Dispatching recovery alert");
-        self.dispatch_alert(kind, "recovered", now_ts, &html).await;
+        let _ = self.dispatch_alert(kind, "recovered", now_ts, &html).await;
     }
 
-    async fn dispatch_alert(&self, kind: AlertKind, phase: &str, now_ts: i64, html: &str) {
+    async fn dispatch_alert(&self, kind: AlertKind, phase: &str, now_ts: i64, html: &str) -> bool {
         // When the DB itself is the faulty component, send directly via Telegram HTTP API
         // so operators are still alerted immediately.
         if kind == AlertKind::DatabaseError {
-            let _ = self.tg.send_html(&self.chat_id, html).await;
-            return;
+            return match self.tg.send_html(&self.chat_id, html).await {
+                TelegramSendOutcome::Sent(_) => true,
+                other => {
+                    error!(?other, "Direct emergency Telegram alert delivery failed");
+                    false
+                }
+            };
         }
 
         let dedupe_key = format!("alert:{kind:?}:{phase}:{now_ts}");
@@ -156,10 +186,17 @@ impl AlertManager {
         {
             Ok(_) => {
                 self.wake_notify.notify_one();
+                true
             }
             Err(e) => {
                 error!(error = %e, "Failed enqueueing alert into DB; falling back to direct Telegram send");
-                let _ = self.tg.send_html(&self.chat_id, html).await;
+                match self.tg.send_html(&self.chat_id, html).await {
+                    TelegramSendOutcome::Sent(_) => true,
+                    other => {
+                        error!(?other, "Fallback direct Telegram alert delivery failed");
+                        false
+                    }
+                }
             }
         }
     }
@@ -203,22 +240,32 @@ impl AlertManager {
                 }
             };
 
-            // 2. HTTP RPC nodes health
+            // 2. HTTP RPC nodes health (separate total outage from partial degradation so escalation is never suppressed)
             let healthy_http = http_pool.healthy_count();
             let total_http = http_pool.total_count();
             if healthy_http == 0 {
                 self.report_anomaly(
-                    AlertKind::RpcUnhealthy,
+                    AlertKind::RpcAllDown,
                     &format!("所有 HTTP RPC 节点均不可用 (0/{total_http})，正在尝试自动切换与恢复"),
                 )
                 .await;
             } else if total_http > 1 && healthy_http < total_http {
+                self.report_recovered(
+                    AlertKind::RpcAllDown,
+                    &format!("部分 HTTP RPC 节点已恢复 ({healthy_http}/{total_http})"),
+                )
+                .await;
                 self.report_anomaly(
                     AlertKind::RpcUnhealthy,
                     &format!("部分 HTTP RPC 节点异常，当前可用节点：{healthy_http}/{total_http}"),
                 )
                 .await;
             } else {
+                self.report_recovered(
+                    AlertKind::RpcAllDown,
+                    &format!("所有 HTTP RPC 节点恢复健康 ({healthy_http}/{total_http})"),
+                )
+                .await;
                 self.report_recovered(
                     AlertKind::RpcUnhealthy,
                     &format!("所有 HTTP RPC 节点恢复健康 ({healthy_http}/{total_http})"),

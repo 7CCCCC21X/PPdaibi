@@ -16,13 +16,13 @@ RUN mkdir -p src migrations/postgres migrations/sqlite \
     && echo "fn main() {}" > src/main.rs \
     && echo "" > src/lib.rs \
     && (cargo build --release --locked || cargo build --release) \
-    && rm -rf src target/release/bsc-token-monitor target/release/deps/bsc_token_monitor* target/release/deps/libbsc_token_monitor*
+    && rm -rf src target/release/bsc-token-monitor target/release/deps/bsc_token_monitor* target/release/deps/libbsc_token_monitor* target/release/.fingerprint/bsc-token-monitor*
 
 # Build real application binary
 COPY migrations ./migrations
 COPY web ./web
 COPY src ./src
-RUN cargo build --release --bin bsc-token-monitor
+RUN touch src/main.rs src/lib.rs && cargo build --release --bin bsc-token-monitor
 
 FROM debian:bookworm-slim AS runtime
 
@@ -49,7 +49,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 EXPOSE 8080
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${PORT:-8080}/health" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

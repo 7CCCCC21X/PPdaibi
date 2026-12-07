@@ -5,12 +5,17 @@ use crate::rpc::http::HttpRpcPool;
 use crate::rpc::RpcRuntimeState;
 use crate::types::{parse_hex_u64, RecentBlockRecord};
 use chrono::Utc;
+use futures_util::stream::{self, StreamExt};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 use tracing::{debug, error, info, warn};
 
 const RECENT_BLOCKS_RETENTION: u64 = 2_000;
+const RECONCILER_LOG_CONCURRENCY: usize = 8;
+const RETENTION_PRUNE_INTERVAL: Duration = Duration::from_secs(1800);
+const RETENTION_PRUNE_BATCH: i64 = 2_000;
+const DEAD_LETTER_RETENTION_DAYS: i64 = 30;
 
 pub struct BlockReconciler {
     cfg: Arc<Config>,
@@ -52,12 +57,14 @@ impl BlockReconciler {
             interval_secs = self.cfg.reconcile_interval_secs,
             chunk_size = self.cfg.backfill_chunk_size,
             reorg_lookback = self.cfg.reorg_lookback_blocks,
+            event_retention_days = self.cfg.event_retention_days,
             "HTTP block reconciler & reorg verifier started"
         );
 
         // Run an immediate catch-up tick on startup to cover downtime/redeploy gaps
         self.reconcile_once(true).await;
 
+        let mut last_retention_prune = Instant::now();
         let mut interval =
             tokio::time::interval(Duration::from_secs(self.cfg.reconcile_interval_secs));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -76,6 +83,48 @@ impl BlockReconciler {
             };
 
             self.reconcile_once(triggered_by_notify).await;
+
+            if last_retention_prune.elapsed() >= RETENTION_PRUNE_INTERVAL {
+                last_retention_prune = Instant::now();
+                self.prune_retention_once().await;
+            }
+        }
+    }
+
+    /// Execute one bounded retention pruning pass for historical events and stale dead letters.
+    pub async fn prune_retention_once(&self) {
+        let now = Utc::now().timestamp();
+        if self.cfg.event_retention_days > 0 {
+            let retention_secs = (self.cfg.event_retention_days as i64).saturating_mul(86_400);
+            let cutoff = now.saturating_sub(retention_secs);
+            match self
+                .db
+                .prune_old_transfer_events(cutoff, RETENTION_PRUNE_BATCH)
+                .await
+            {
+                Ok(deleted) if deleted > 0 => {
+                    info!(
+                        deleted,
+                        retention_days = self.cfg.event_retention_days,
+                        "Pruned expired transfer_events rows"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => warn!(error = %e, "Failed pruning expired transfer_events"),
+            }
+        }
+
+        let dead_cutoff = now.saturating_sub(DEAD_LETTER_RETENTION_DAYS * 86_400);
+        match self
+            .db
+            .prune_old_dead_letters(dead_cutoff, RETENTION_PRUNE_BATCH)
+            .await
+        {
+            Ok(deleted) if deleted > 0 => {
+                info!(deleted, "Pruned expired dead_letter notifications");
+            }
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "Failed pruning expired dead_letter notifications"),
         }
     }
 
@@ -166,7 +215,9 @@ impl BlockReconciler {
             if *self.shutdown_rx.borrow() {
                 break;
             }
-            let window_end = (cursor + window_size - 1).min(latest_block);
+            let window_end = cursor
+                .saturating_add(window_size.saturating_sub(1))
+                .min(latest_block);
 
             match self
                 .http_pool
@@ -179,11 +230,13 @@ impl BlockReconciler {
                 .await
             {
                 Ok(logs) => {
-                    for log in logs {
-                        if self.processor.process_log(log).await {
-                            total_new_events += 1;
-                        }
-                    }
+                    let inserted = stream::iter(logs)
+                        .map(|log| self.processor.process_log(log))
+                        .buffer_unordered(RECONCILER_LOG_CONCURRENCY)
+                        .filter(|was_inserted| std::future::ready(*was_inserted))
+                        .count()
+                        .await;
+                    total_new_events += inserted;
 
                     // Persist canonical tip header & advance cursor ONLY after processing all logs
                     let _ = self.record_canonical_tip(window_end).await;
@@ -192,6 +245,9 @@ impl BlockReconciler {
                         break;
                     }
                     self.rpc_state.set_last_processed_block(window_end);
+                    if window_end == u64::MAX {
+                        break;
+                    }
                     cursor = window_end + 1;
                 }
                 Err(e) => {

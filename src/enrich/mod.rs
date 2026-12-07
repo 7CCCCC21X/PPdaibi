@@ -110,29 +110,34 @@ impl EnrichmentService {
         let receipt = cached_receipt.or(rpc_batch.receipt);
 
         // Determine if EOA check is needed for classification when receipt has no direct token call
+        // and no Swap/LP/known-pool signal (skips 2 wasted eth_getCode RPCs on every DEX trade).
         let mut from_is_contract = None;
         let mut to_is_contract = None;
         if !is_mint && !is_burn {
-            let need_code_check = match &receipt {
-                Some(r) => {
-                    let tx_to_token =
-                        r.to.as_deref()
-                            .and_then(|s| s.parse::<Address>().ok())
-                            .map(|a| a == log.token_address)
-                            .unwrap_or(false);
-                    !tx_to_token
-                }
-                None => false,
-            };
+            let preliminary = classify_transfer(
+                log.token_address,
+                log.from,
+                log.to,
+                receipt.as_ref(),
+                &market_data.dex_pools,
+                None,
+                None,
+            );
+            let need_code_check = preliminary == TransferType::Unknown && receipt.is_some();
             if need_code_check {
                 let remaining = self.timeout.saturating_sub(started.elapsed());
                 if remaining >= Duration::from_millis(120) {
-                    let (fc, tc) = tokio::join!(
-                        self.http_pool.is_contract(log.from, Some(remaining)),
-                        self.http_pool.is_contract(log.to, Some(remaining))
-                    );
-                    from_is_contract = fc.ok();
-                    to_is_contract = tc.ok();
+                    if let Ok((fc, tc)) = tokio::time::timeout(remaining, async {
+                        tokio::join!(
+                            self.http_pool.is_contract(log.from, Some(remaining)),
+                            self.http_pool.is_contract(log.to, Some(remaining))
+                        )
+                    })
+                    .await
+                    {
+                        from_is_contract = fc.ok();
+                        to_is_contract = tc.ok();
+                    }
                 }
             }
         }

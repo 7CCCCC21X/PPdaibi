@@ -1,4 +1,4 @@
-use crate::db::InsertTransferOutcome;
+use crate::db::{escape_like_pattern, InsertTransferOutcome};
 use crate::types::{
     MonitoredToken, NewTransferEvent, NotificationRecord, QueueCounts, RecentBlockRecord,
     StatsSummary, TransferEventRecord, TransferQueryFilter, TransferTypeBreakdown,
@@ -148,6 +148,21 @@ pub async fn count_events_for_token(pool: &PgPool, address_lower: &str) -> Resul
     Ok(row.get("cnt"))
 }
 
+pub async fn count_events_by_token(pool: &PgPool) -> Result<HashMap<String, i64>> {
+    let rows = sqlx::query(
+        "SELECT token_address, COUNT(*) AS cnt FROM transfer_events WHERE reorged = FALSE GROUP BY token_address",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let addr: String = r.get("token_address");
+        let cnt: i64 = r.get("cnt");
+        out.insert(addr, cnt);
+    }
+    Ok(out)
+}
+
 pub async fn upsert_recent_block(pool: &PgPool, block: &RecentBlockRecord) -> Result<()> {
     sqlx::query(
         r#"
@@ -155,7 +170,11 @@ pub async fn upsert_recent_block(pool: &PgPool, block: &RecentBlockRecord) -> Re
         VALUES ($1, $2, $3, $4, $5)
         ON CONFLICT (block_number) DO UPDATE SET
             block_hash = EXCLUDED.block_hash,
-            parent_hash = EXCLUDED.parent_hash,
+            parent_hash = CASE
+                WHEN EXCLUDED.parent_hash = '' AND recent_blocks.block_hash = EXCLUDED.block_hash
+                THEN recent_blocks.parent_hash
+                ELSE EXCLUDED.parent_hash
+            END,
             block_timestamp = EXCLUDED.block_timestamp,
             processed_at = EXCLUDED.processed_at
         "#,
@@ -518,7 +537,7 @@ pub async fn mark_notification_sent(
             lease_until = NULL,
             last_error = NULL,
             updated_at = $3
-        WHERE id = $1
+        WHERE id = $1 AND status = 'sending'
         "#,
     )
     .bind(id)
@@ -550,7 +569,7 @@ pub async fn reschedule_notification(
             lease_until = NULL,
             last_error = $5,
             updated_at = $6
-        WHERE id = $1
+        WHERE id = $1 AND status = 'sending'
         "#,
     )
     .bind(id)
@@ -577,7 +596,7 @@ pub async fn mark_notification_dead_letter(
             lease_until = NULL,
             last_error = $2,
             updated_at = $3
-        WHERE id = $1
+        WHERE id = $1 AND status = 'sending'
         "#,
     )
     .bind(id)
@@ -626,30 +645,99 @@ pub async fn get_dead_letter_notifications(
     Ok(rows.iter().map(map_notification_row).collect())
 }
 
-pub async fn retry_dead_letter_notifications(pool: &PgPool, now: i64) -> Result<u64> {
+pub async fn retry_dead_letter_notifications(
+    pool: &PgPool,
+    default_chat_id: &str,
+    whale_chat_id: &str,
+    now: i64,
+) -> Result<u64> {
     let res = sqlx::query(
         r#"
         UPDATE notification_queue
         SET status = 'pending',
+            chat_id = CASE
+                WHEN dedupe_key LIKE 'whale:%' THEN $3
+                ELSE $2
+            END,
             attempt_count = 0,
             next_attempt_at = $1,
             lease_until = NULL,
+            last_error = NULL,
             updated_at = $1
         WHERE status = 'dead_letter'
         "#,
     )
     .bind(now)
+    .bind(default_chat_id)
+    .bind(whale_chat_id)
     .execute(pool)
     .await?;
     Ok(res.rows_affected())
 }
 
-pub async fn prune_old_sent_notifications(pool: &PgPool, older_than: i64) -> Result<u64> {
-    let res =
-        sqlx::query("DELETE FROM notification_queue WHERE status = 'sent' AND updated_at < $1")
-            .bind(older_than)
-            .execute(pool)
-            .await?;
+pub async fn prune_old_sent_notifications(
+    pool: &PgPool,
+    older_than: i64,
+    batch_limit: i64,
+) -> Result<u64> {
+    let res = sqlx::query(
+        r#"
+        DELETE FROM notification_queue
+        WHERE id IN (
+            SELECT id FROM notification_queue
+            WHERE status = 'sent' AND updated_at < $1
+            LIMIT $2
+        )
+        "#,
+    )
+    .bind(older_than)
+    .bind(batch_limit)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn prune_old_transfer_events(
+    pool: &PgPool,
+    older_than: i64,
+    batch_limit: i64,
+) -> Result<u64> {
+    let res = sqlx::query(
+        r#"
+        DELETE FROM transfer_events
+        WHERE id IN (
+            SELECT id FROM transfer_events
+            WHERE created_at < $1
+            LIMIT $2
+        )
+        "#,
+    )
+    .bind(older_than)
+    .bind(batch_limit)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn prune_old_dead_letters(
+    pool: &PgPool,
+    older_than: i64,
+    batch_limit: i64,
+) -> Result<u64> {
+    let res = sqlx::query(
+        r#"
+        DELETE FROM notification_queue
+        WHERE id IN (
+            SELECT id FROM notification_queue
+            WHERE status = 'dead_letter' AND updated_at < $1
+            LIMIT $2
+        )
+        "#,
+    )
+    .bind(older_than)
+    .bind(batch_limit)
+    .execute(pool)
+    .await?;
     Ok(res.rows_affected())
 }
 
@@ -681,6 +769,12 @@ pub async fn get_stats_summary(pool: &PgPool, today_start_utc: i64) -> Result<St
             COUNT(*) FILTER (WHERE filtered_out = TRUE) AS filtered_events,
             COUNT(*) FILTER (WHERE reorged = TRUE) AS reorged_events,
             COUNT(*) FILTER (WHERE is_whale = TRUE AND reorged = FALSE) AS whale_events,
+            COUNT(*) FILTER (WHERE reorged = FALSE AND transfer_type = 'transfer') AS type_transfer,
+            COUNT(*) FILTER (WHERE reorged = FALSE AND transfer_type = 'buy') AS type_buy,
+            COUNT(*) FILTER (WHERE reorged = FALSE AND transfer_type = 'sell') AS type_sell,
+            COUNT(*) FILTER (WHERE reorged = FALSE AND transfer_type = 'mint') AS type_mint,
+            COUNT(*) FILTER (WHERE reorged = FALSE AND transfer_type = 'burn') AS type_burn,
+            COUNT(*) FILTER (WHERE reorged = FALSE AND transfer_type NOT IN ('transfer', 'buy', 'sell', 'mint', 'burn')) AS type_unknown,
             MAX(created_at) AS last_event_at
         FROM transfer_events
         "#,
@@ -689,25 +783,14 @@ pub async fn get_stats_summary(pool: &PgPool, today_start_utc: i64) -> Result<St
     .fetch_one(pool)
     .await?;
 
-    let type_rows = sqlx::query(
-        "SELECT transfer_type, COUNT(*) AS cnt FROM transfer_events WHERE reorged = FALSE GROUP BY transfer_type",
-    )
-    .fetch_all(pool)
-    .await?;
-
-    let mut breakdown = TransferTypeBreakdown::default();
-    for r in type_rows {
-        let t: String = r.get("transfer_type");
-        let cnt: i64 = r.get("cnt");
-        match t.as_str() {
-            "transfer" => breakdown.transfer = cnt,
-            "buy" => breakdown.buy = cnt,
-            "sell" => breakdown.sell = cnt,
-            "mint" => breakdown.mint = cnt,
-            "burn" => breakdown.burn = cnt,
-            _ => breakdown.unknown += cnt,
-        }
-    }
+    let breakdown = TransferTypeBreakdown {
+        transfer: ev_row.get("type_transfer"),
+        buy: ev_row.get("type_buy"),
+        sell: ev_row.get("type_sell"),
+        mint: ev_row.get("type_mint"),
+        burn: ev_row.get("type_burn"),
+        unknown: ev_row.get("type_unknown"),
+    };
 
     let queue = get_queue_counts(pool).await?;
 
@@ -823,7 +906,7 @@ pub async fn get_transfers_since(
         sqlx::query(
             r#"
             SELECT * FROM transfer_events
-            WHERE reorged = FALSE AND block_timestamp >= $1 AND LOWER(token_address) = $2
+            WHERE reorged = FALSE AND block_timestamp >= $1 AND token_address = $2
             ORDER BY block_timestamp DESC, id DESC
             LIMIT $3
             "#,
@@ -862,7 +945,7 @@ pub async fn query_transfers(
         QueryBuilder::new("SELECT * FROM transfer_events WHERE reorged = FALSE");
 
     if let Some(tok) = filter.token_address.as_deref().filter(|s| !s.is_empty()) {
-        qb.push(" AND LOWER(token_address) = ");
+        qb.push(" AND token_address = ");
         qb.push_bind(tok.to_ascii_lowercase());
     }
     if let Some(tt) = filter.transfer_type.as_deref().filter(|s| !s.is_empty()) {
@@ -898,15 +981,16 @@ pub async fn query_transfers(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let pattern = format!("%{}%", q.to_ascii_lowercase());
+        let pattern = escape_like_pattern(&q.to_lowercase());
         qb.push(" AND (LOWER(tx_hash) LIKE ");
         qb.push_bind(pattern.clone());
-        qb.push(" OR LOWER(from_address) LIKE ");
+        qb.push(" ESCAPE '\\' OR LOWER(from_address) LIKE ");
         qb.push_bind(pattern.clone());
-        qb.push(" OR LOWER(to_address) LIKE ");
+        qb.push(" ESCAPE '\\' OR LOWER(to_address) LIKE ");
         qb.push_bind(pattern.clone());
-        qb.push(" OR LOWER(token_symbol) LIKE ");
+        qb.push(" ESCAPE '\\' OR LOWER(token_symbol) LIKE ");
         qb.push_bind(pattern);
+        qb.push(" ESCAPE '\\'");
         if !filter.matched_label_addresses.is_empty() {
             qb.push(" OR LOWER(from_address) IN (");
             {

@@ -90,7 +90,7 @@ impl RpcRuntimeState {
         let ws_connected = self.ws_connected.load(Ordering::Relaxed);
         let disconnected_since = self.ws_disconnected_since.load(Ordering::Relaxed);
         let ws_disconnected_secs = if ws_enabled && !ws_connected && disconnected_since > 0 {
-            now.saturating_sub(disconnected_since) as u64
+            now.saturating_sub(disconnected_since).max(0) as u64
         } else {
             0
         };
