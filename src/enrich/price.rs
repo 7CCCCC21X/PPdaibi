@@ -1,5 +1,6 @@
 use crate::types::{address_key, parse_address};
 use alloy_primitives::Address;
+use chrono::Utc;
 use moka::future::Cache;
 use reqwest::Client;
 use rust_decimal::Decimal;
@@ -15,6 +16,7 @@ pub struct TokenMarketData {
     pub price_usd: Option<Decimal>,
     pub dex_pools: HashSet<Address>,
     pub primary_pair_url: Option<String>,
+    pub fetched_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +101,7 @@ impl PriceService {
                     price_usd: None,
                     dex_pools: self.static_dex_pools.clone(),
                     primary_pair_url: None,
+                    fetched_at: None,
                 }
             }
         }
@@ -110,6 +113,7 @@ impl PriceService {
             price_usd: None,
             dex_pools: self.static_dex_pools.clone(),
             primary_pair_url: None,
+            fetched_at: None,
         };
 
         let pairs = match self.fetch_dexscreener_pairs(token).await {
@@ -138,6 +142,7 @@ impl PriceService {
                         best_liquidity = liq;
                         data.price_usd = Some(price);
                         data.primary_pair_url = pair.url.clone();
+                        data.fetched_at = Some(Utc::now().timestamp());
                     }
                 }
             }

@@ -1023,6 +1023,16 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     cmd.handle_message(mk_msg(42, "/summary 24h")).await;
     assert!(last_text(&replies).contains("资金汇总"));
 
+    cmd.handle_message(mk_msg(42, "/summary 24h PREDICT")).await;
+    let sum_tok_txt = last_text(&replies);
+    assert!(sum_tok_txt.contains("PREDICT"));
+    assert!(sum_tok_txt.contains("资金汇总"));
+
+    cmd.handle_message(mk_msg(42, "/chatid")).await;
+    let chatid_txt = last_text(&replies);
+    assert!(chatid_txt.contains("当前会话 Chat ID"));
+    assert!(chatid_txt.contains("-100999"));
+
     cmd.handle_message(mk_msg(42, "/backfill 20")).await;
     assert!(last_text(&replies).contains("历史区块回溯完成"));
 
@@ -1037,9 +1047,13 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .await;
     assert_eq!(tokens_rx.borrow().len(), 1);
 
-    for c in [
-        "/start", "/check", "/status", "/stats", "/recent", "/token", "/help",
-    ] {
+    cmd.handle_message(mk_msg(42, "/start")).await;
+    let start_txt = last_text(&replies);
+    assert!(start_txt.contains("当前会话 ID"));
+    assert!(start_txt.contains("通知目标 ID"));
+    assert!(start_txt.contains("-100999"));
+
+    for c in ["/check", "/status", "/stats", "/recent", "/token", "/help"] {
         cmd.handle_message(mk_msg(42, c)).await;
     }
 
@@ -1134,6 +1148,9 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     assert_eq!(ov["chain_id"], 56);
     assert_eq!(ov["auth_configured"], true);
     assert!(ov["notify_types"].is_array());
+    assert!(ov["server_time"].as_i64().unwrap() > 0);
+    assert!(!ov["server_time_beijing"].as_str().unwrap().is_empty());
+    assert_eq!(ov["telegram_chat_id"], "-100999");
 
     let sum_resp: Value = client
         .get(format!("{base}/api/summary?hours=24"))
@@ -1319,7 +1336,7 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     assert_eq!(web_test.status(), 200);
 
     // 6. Verify dead-letter viewer, 1-click retry, AND clear dead letters
-    db.enqueue_notification("dead_key_1", "-100999", "dead msg", 0)
+    db.enqueue_notification("dead_key_1", "-100999", "<b>测试死信</b> 100 PREDICT", 0)
         .await
         .unwrap();
     let claimed = db
@@ -1340,6 +1357,8 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .await
         .unwrap();
     assert_eq!(dead_list.as_array().unwrap().len(), 1);
+    assert_eq!(dead_list[0]["chat_id"], "-100999");
+    assert_eq!(dead_list[0]["message_preview"], "测试死信 100 PREDICT");
     assert!(dead_list[0]["last_error"]
         .as_str()
         .unwrap()
@@ -1860,4 +1879,330 @@ async fn test_address_rules_whale_routing_type_filter_summary_and_digest() {
         .await
         .unwrap());
     assert_eq!(db.get_queue_counts().await.unwrap().pending, 1);
+}
+
+#[tokio::test]
+async fn test_server_side_transfer_filtering_delivery_status_and_per_token_summary() {
+    let rpc_server = MockServer::start().await;
+    let dex_server = MockServer::start().await;
+    let tg_server = MockServer::start().await;
+
+    // Mock DexScreener for TOKEN_ADDR so price_updated_at & price_age_secs are populated
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/token-pairs/v1/bsc/{}",
+            address_key(TOKEN_ADDR)
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "chainId": "bsc",
+                "pairAddress": "0x3333333333333333333333333333333333333333",
+                "priceUsd": "0.25",
+                "liquidity": { "usd": 500000.0 }
+            }
+        ])))
+        .mount(&dex_server)
+        .await;
+
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let tok1 = test_token(TOKEN_ADDR, "PREDICT", "Predict", 18);
+    let tok2 = test_token(TOKEN2_ADDR, "USDT", "Tether USD", 18);
+    db.upsert_token(&tok1).await.unwrap();
+    db.upsert_token(&tok2).await.unwrap();
+
+    let now_ts = Utc::now().timestamp();
+    let other_from = address!("7777777777777777777777777777777777777777");
+    let other_to = address!("8888888888888888888888888888888888888888");
+
+    // Seed an address book rule on USER_FROM: label="做市商主号", watched=true
+    let watched_rule = AddressRule {
+        address: address_key(USER_FROM),
+        checksum_address: address_checksum(USER_FROM),
+        label: Some("做市商主号".to_string()),
+        is_watched: true,
+        is_ignored: false,
+        updated_at: now_ts,
+    };
+    db.upsert_address_rule(&watched_rule).await.unwrap();
+
+    // 1. Insert 1 OLDER USDT whale buy at block 100 (should still be found by server-side
+    //    filtering even after 55 newer PREDICT transfers push it past limit=50!)
+    let usdt_tx = "0x1000000000000000000000000000000000000000000000000000000000000100";
+    let usdt_ev = bsc_token_monitor::types::NewTransferEvent {
+        tx_hash: usdt_tx.to_string(),
+        log_index: 0,
+        block_number: 100,
+        block_hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .to_string(),
+        block_timestamp: now_ts - 600,
+        token_address: address_key(TOKEN2_ADDR),
+        token_symbol: "USDT".to_string(),
+        token_decimals: 18,
+        from_address: address_checksum(USER_FROM),
+        to_address: address_checksum(USER_TO),
+        amount_raw: "50000000000000000000000".to_string(),
+        amount_formatted: "50,000".to_string(),
+        usd_value: Some("50000.00".to_string()),
+        transfer_type: "buy".to_string(),
+        is_whale: true,
+        from_balance: Some("100,000".to_string()),
+        to_balance: Some("50,000".to_string()),
+        detect_latency_ms: 120,
+        source: "ws".to_string(),
+        notified: true,
+        filtered_out: false,
+        created_at: now_ts - 600,
+    };
+    db.record_transfer_and_enqueue(&usdt_ev, None)
+        .await
+        .unwrap();
+    // Simulate Telegram delivery failure (dead_letter) for that USDT event
+    db.enqueue_notification(
+        &format!("transfer:{usdt_tx}:0"),
+        "-100999",
+        "<b>USDT 买入</b> 50,000 USDT",
+        10,
+    )
+    .await
+    .unwrap();
+    let claimed_dead = db
+        .claim_next_notification(now_ts + 10, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    db.mark_notification_dead_letter(claimed_dead.id, "HTTP 400: Bad Request: chat not found")
+        .await
+        .unwrap();
+
+    // 2. Insert 55 NEWER PREDICT transfers at blocks 101..=155 (odd blocks filtered_out, even notified)
+    for i in 1..=55i64 {
+        let tx_hash = format!("0x{:064x}", 0x2000 + i);
+        let filtered = i % 2 == 1;
+        let ev = bsc_token_monitor::types::NewTransferEvent {
+            tx_hash: tx_hash.clone(),
+            log_index: 0,
+            block_number: 100 + i,
+            block_hash: format!("0x{:064x}", 0x3000 + i),
+            block_timestamp: now_ts - (60 - i),
+            token_address: address_key(TOKEN_ADDR),
+            token_symbol: "PREDICT".to_string(),
+            token_decimals: 18,
+            from_address: address_checksum(other_from),
+            to_address: address_checksum(other_to),
+            amount_raw: "100000000000000000000".to_string(),
+            amount_formatted: "100".to_string(),
+            usd_value: Some("25.00".to_string()),
+            transfer_type: "transfer".to_string(),
+            is_whale: false,
+            from_balance: None,
+            to_balance: None,
+            detect_latency_ms: 80,
+            source: "ws".to_string(),
+            notified: !filtered,
+            filtered_out: filtered,
+            created_at: now_ts - (60 - i),
+        };
+        db.record_transfer_and_enqueue(&ev, None).await.unwrap();
+        if i == 54 {
+            // Mark newest even row as genuinely sent in notification_queue
+            db.enqueue_notification(&format!("transfer:{tx_hash}:0"), "-100999", "sent ok", 5)
+                .await
+                .unwrap();
+            let c = db
+                .claim_next_notification(now_ts + 10, 30)
+                .await
+                .unwrap()
+                .unwrap();
+            db.mark_notification_sent(c.id, Some(9999)).await.unwrap();
+        }
+    }
+
+    let cfg = test_config(
+        vec![rpc_server.uri()],
+        vec![],
+        tg_server.uri(),
+        dex_server.uri(),
+        "sqlite::memory:".to_string(),
+    );
+    let http_pool = HttpRpcPool::new(cfg.bsc_http_rpc_urls.clone()).unwrap();
+    let rpc_state = Arc::new(RpcRuntimeState::new(false));
+    let (monitor_state, _rx) = MonitorState::with_config(
+        vec![tok1, tok2],
+        vec![watched_rule],
+        MonitorRuntimeConfig::from_config(&cfg, false, "0".to_string()),
+    );
+    let price_service = PriceService::new(dex_server.uri(), 60, HashSet::new());
+    let enrichment = EnrichmentService::new(Arc::clone(&http_pool), price_service, 400);
+    let tg = TelegramClient::new(tg_server.uri(), "test_token".to_string()).unwrap();
+    let wake_dispatcher = Arc::new(Notify::new());
+    let reconcile_notify = Arc::new(Notify::new());
+    let processor = EventProcessor::new(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&http_pool),
+        Arc::clone(&enrichment),
+        Arc::clone(&monitor_state),
+        Arc::clone(&rpc_state),
+        Arc::clone(&wake_dispatcher),
+        reconcile_notify,
+    );
+
+    let app = build_health_router(HealthState {
+        cfg,
+        db,
+        http_pool,
+        enrichment,
+        processor,
+        rpc_state,
+        monitor_state,
+        tg,
+        wake_dispatcher,
+        started_at: Instant::now(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // A. Default limit=50 returns 50 newest PREDICT rows (USDT at block 100 is beyond row 50)
+    let latest_50: Vec<Value> = client
+        .get(format!("{base}/api/transfers?limit=50"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(latest_50.len(), 50);
+    assert!(latest_50.iter().all(|r| r["token_symbol"] == "PREDICT"));
+    // Row block 154 has verified sent status; odd row block 155 has filtered status
+    assert_eq!(latest_50[0]["delivery_status"], "filtered");
+    assert_eq!(latest_50[1]["delivery_status"], "sent");
+
+    // B. Server-side token filter FINDS the older USDT row past limit=50 AND exposes real dead_letter status!
+    let usdt_only: Vec<Value> = client
+        .get(format!(
+            "{base}/api/transfers?limit=50&token={}",
+            address_key(TOKEN2_ADDR)
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(usdt_only.len(), 1);
+    assert_eq!(usdt_only[0]["token_symbol"], "USDT");
+    assert_eq!(usdt_only[0]["delivery_status"], "dead_letter");
+    assert!(usdt_only[0]["delivery_error"]
+        .as_str()
+        .unwrap()
+        .contains("chat not found"));
+
+    // C. Server-side search by address book label ("做市商") finds the older USDT row
+    let by_label: Vec<Value> = client
+        .get(format!("{base}/api/transfers?limit=50&q=做市商"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_label.len(), 1);
+    assert_eq!(by_label[0]["tx_hash"], usdt_tx);
+
+    // D. whale_only, watched_only, type=buy, and hide_filtered filters work in SQL
+    let whale_rows: Vec<Value> = client
+        .get(format!("{base}/api/transfers?limit=50&whale_only=true"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(whale_rows.len(), 1);
+    assert_eq!(whale_rows[0]["tx_hash"], usdt_tx);
+
+    let watched_rows: Vec<Value> = client
+        .get(format!("{base}/api/transfers?limit=50&watched_only=true"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(watched_rows.len(), 1);
+    assert_eq!(watched_rows[0]["is_watched"], true);
+
+    let buy_rows: Vec<Value> = client
+        .get(format!("{base}/api/transfers?limit=50&type=buy"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(buy_rows.len(), 1);
+
+    let clean_rows: Vec<Value> = client
+        .get(format!("{base}/api/transfers?limit=50&hide_filtered=true"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clean_rows.len(), 28); // 27 even PREDICT + 1 USDT
+    assert!(clean_rows.iter().all(|r| r["filtered_out"] == false));
+
+    // E. Per-token summary isolates USDT vs combined summary
+    let usdt_sum: Value = client
+        .get(format!(
+            "{base}/api/summary?hours=24&token={}",
+            address_key(TOKEN2_ADDR)
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(usdt_sum["token_symbol"], "USDT");
+    assert_eq!(usdt_sum["total_events"], 1);
+    assert_eq!(usdt_sum["buy_count"], 1);
+    assert_eq!(usdt_sum["buy_usd_total"], "$50,000.00");
+
+    let all_sum: Value = client
+        .get(format!("{base}/api/summary?hours=24"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(all_sum["token_symbol"].is_null());
+    assert_eq!(all_sum["total_events"], 56);
+
+    // F. /api/tokens includes price_updated_at & price_age_secs for PREDICT
+    let tokens_json: Vec<Value> = client
+        .get(format!("{base}/api/tokens"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pred = tokens_json
+        .iter()
+        .find(|t| t["symbol"] == "PREDICT")
+        .unwrap();
+    assert_eq!(pred["price_usd"], "0.25");
+    assert!(pred["price_updated_at"].as_i64().unwrap() > 0);
+    assert!(pred["price_age_secs"].as_i64().unwrap() >= 0);
+
+    srv.abort();
 }

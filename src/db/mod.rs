@@ -4,7 +4,7 @@ mod sqlite;
 use crate::math::format_usd;
 use crate::types::{
     AddressRule, MonitoredToken, NewTransferEvent, NotificationRecord, PeriodSummary, QueueCounts,
-    RecentBlockRecord, StatsSummary, TopAddressStat, TransferEventRecord,
+    RecentBlockRecord, StatsSummary, TopAddressStat, TransferEventRecord, TransferQueryFilter,
 };
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
@@ -548,14 +548,43 @@ impl Database {
         }
     }
 
+    pub async fn query_transfers(
+        &self,
+        filter: &TransferQueryFilter,
+    ) -> Result<Vec<TransferEventRecord>> {
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::query_transfers(p, filter).await,
+            DbBackend::Sqlite(p) => sqlite::query_transfers(p, filter).await,
+        }
+    }
+
+    pub async fn get_notification_statuses_for_keys(
+        &self,
+        dedupe_keys: &[String],
+    ) -> Result<HashMap<String, (String, Option<String>)>> {
+        match &self.backend {
+            DbBackend::Postgres(p) => {
+                postgres::get_notification_statuses_for_keys(p, dedupe_keys).await
+            }
+            DbBackend::Sqlite(p) => {
+                sqlite::get_notification_statuses_for_keys(p, dedupe_keys).await
+            }
+        }
+    }
+
     pub async fn get_transfers_since(
         &self,
         since_utc_secs: i64,
         limit: i64,
+        token_address: Option<&str>,
     ) -> Result<Vec<TransferEventRecord>> {
         match &self.backend {
-            DbBackend::Postgres(p) => postgres::get_transfers_since(p, since_utc_secs, limit).await,
-            DbBackend::Sqlite(p) => sqlite::get_transfers_since(p, since_utc_secs, limit).await,
+            DbBackend::Postgres(p) => {
+                postgres::get_transfers_since(p, since_utc_secs, limit, token_address).await
+            }
+            DbBackend::Sqlite(p) => {
+                sqlite::get_transfers_since(p, since_utc_secs, limit, token_address).await
+            }
         }
     }
 
@@ -565,12 +594,28 @@ impl Database {
         hours: u32,
         labels: &HashMap<String, String>,
     ) -> Result<PeriodSummary> {
+        self.get_period_summary_for_token(hours, labels, None, None)
+            .await
+    }
+
+    /// Compute exact Decimal USD flow & top active senders/receivers optionally scoped to one token.
+    pub async fn get_period_summary_for_token(
+        &self,
+        hours: u32,
+        labels: &HashMap<String, String>,
+        token_address: Option<&str>,
+        token_symbol: Option<String>,
+    ) -> Result<PeriodSummary> {
         let clamped_hours = hours.clamp(1, 168);
         let since = Utc::now().timestamp() - i64::from(clamped_hours) * 3600;
-        let rows = self.get_transfers_since(since, 20_000).await?;
+        let rows = self
+            .get_transfers_since(since, 20_000, token_address)
+            .await?;
 
         let mut summary = PeriodSummary {
             hours: clamped_hours,
+            token_address: token_address.map(|s| s.to_ascii_lowercase()),
+            token_symbol,
             ..Default::default()
         };
         let mut buy_usd = Decimal::ZERO;

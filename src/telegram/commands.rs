@@ -10,7 +10,7 @@ use crate::telegram::formatter::{
     beijing_today_start_utc, build_menu_keyboard, escape_html, format_active_check_report,
     format_address_rules, format_beijing_time, format_help_message, format_period_summary,
     format_recent_transfers, format_stats_message, format_status_message,
-    format_test_preview_alert, format_token_list, format_tokens_info,
+    format_test_preview_alert, format_token_list, format_tokens_info, short_addr,
 };
 use crate::telegram::{TelegramClient, TelegramSendOutcome, TgCallbackQuery, TgMessage};
 use crate::types::{
@@ -190,12 +190,16 @@ impl CommandHandler {
 
         match cmd.as_str() {
             "/start" | "/menu" => {
-                let reply = self.cmd_start().await;
+                let reply = self.cmd_start(&chat_id_str).await;
                 let kb = build_menu_keyboard(self.monitor_state.is_paused());
                 let _ = self
                     .tg
                     .send_html_with_markup(&chat_id_str, &reply, Some(kb))
                     .await;
+            }
+            "/chatid" => {
+                let reply = self.cmd_chatid(&chat_id_str);
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
             }
             "/check" => {
                 let reply = self.cmd_check().await;
@@ -374,7 +378,31 @@ impl CommandHandler {
         format_active_check_report(&report)
     }
 
-    async fn cmd_start(&self) -> String {
+    fn cmd_chatid(&self, current_chat_id: &str) -> String {
+        let match_note = if current_chat_id == self.cfg.telegram_chat_id {
+            "✅ 当前会话与推送目标 TELEGRAM_CHAT_ID 一致"
+        } else {
+            "ℹ️ 当前会话与推送目标 TELEGRAM_CHAT_ID 不同（如需改发到此处，请复制上方 ID 到 Railway Variables）"
+        };
+        let whale_line = match &self.cfg.whale_chat_id {
+            Some(cid) => format!(
+                "\n大额通道 WHALE_CHAT_ID：<code>{}</code>",
+                escape_html(cid)
+            ),
+            None => String::new(),
+        };
+        format!(
+            "🆔 <b>Telegram Chat ID 信息</b>\n\n\
+             当前会话 Chat ID：<code>{}</code>\n\
+             配置推送目标 TELEGRAM_CHAT_ID：<code>{}</code>{whale_line}\n\n\
+             {match_note}\n\n\
+             <i>提示：个人私聊 ID 为正数（无负号）；超级群/频道 ID 通常以 <code>-100</code> 开头，且需先将机器人拉入群/设为频道管理员。</i>",
+            escape_html(current_chat_id),
+            escape_html(&self.cfg.telegram_chat_id),
+        )
+    }
+
+    async fn cmd_start(&self, current_chat_id: &str) -> String {
         let tokens = self.monitor_state.active_tokens();
         let paused = self.monitor_state.is_paused();
         let min_amount = self.monitor_state.min_transfer_amount();
@@ -385,7 +413,9 @@ impl CommandHandler {
              监控代币：{} 个\n\
              最低提醒数量：{}\n\
              最新区块：{}\n\
-             已处理区块：{}\n\n\
+             已处理区块：{}\n\
+             当前会话 ID：<code>{}</code>\n\
+             通知目标 ID：<code>{}</code>\n\n\
              点击下方快捷菜单按钮，或使用输入框左侧 <b>☰ 菜单</b> 快捷调用指令。",
             if paused {
                 "⏸ 通知已暂停"
@@ -396,6 +426,8 @@ impl CommandHandler {
             escape_html(&min_amount),
             insert_commas(&snap.latest_chain_block.to_string()),
             insert_commas(&snap.last_processed_block.to_string()),
+            escape_html(current_chat_id),
+            escape_html(&self.cfg.telegram_chat_id),
         )
     }
 
@@ -497,8 +529,13 @@ impl CommandHandler {
             TelegramSendOutcome::PermanentError(err)
             | TelegramSendOutcome::RetryableError(err)
             | TelegramSendOutcome::AmbiguousTransportError(err) => {
+                let extra_hint = if err.to_ascii_lowercase().contains("chat not found") {
+                    "\n   💡 排查提示：个人私聊 ID 为正数（无负号）；群组/频道请先拉入机器人并确认带 <code>-100</code> 前缀。在目标聊天发送 <code>/chatid</code> 可直接获取准确 ID。"
+                } else {
+                    ""
+                };
                 format!(
-                    "❌ 推送失败 (目标 Chat: <code>{}</code>)：{}",
+                    "❌ 推送失败 (目标 Chat: <code>{}</code>)：{}{extra_hint}",
                     escape_html(&self.cfg.telegram_chat_id),
                     escape_html(&err)
                 )
@@ -776,22 +813,53 @@ impl CommandHandler {
     }
 
     async fn cmd_summary(&self, args: &[&str]) -> String {
-        let hours: u32 = match args.first().map(|s| s.trim().to_ascii_lowercase()) {
-            None => 24,
-            Some(ref s) if s == "1h" || s == "1" => 1,
-            Some(ref s) if s == "24h" || s == "24" => 24,
-            Some(ref s) => {
-                let digits = s.trim_end_matches('h');
-                match digits.parse::<u32>() {
-                    Ok(v) if (1..=168).contains(&v) => v,
-                    _ => {
-                        return "❌ 时间范围无效。\n用法：<code>/summary</code>（默认 24h）、<code>/summary 1h</code> 或 <code>/summary 12h</code>（1-168 小时）".to_string();
-                    }
+        let mut hours: u32 = 24;
+        let mut token_filter: Option<(String, String)> = None;
+
+        let all_tokens = self.db.list_all_tokens().await.unwrap_or_default();
+
+        for arg in args {
+            let trimmed = arg.trim();
+            let low = trimmed.to_ascii_lowercase();
+            let digits = low.trim_end_matches('h');
+            if let Ok(v) = digits.parse::<u32>() {
+                if (1..=168).contains(&v) {
+                    hours = v;
+                    continue;
                 }
+                return "❌ 时间范围无效，应为 1～168 小时。\n用法：<code>/summary 24h</code>、<code>/summary 1h PREDICT</code>".to_string();
             }
-        };
+            if let Ok(addr) = parse_address(trimmed) {
+                let key = address_key(addr);
+                let sym = all_tokens
+                    .iter()
+                    .find(|t| t.address.eq_ignore_ascii_case(&key))
+                    .map(|t| t.symbol.clone())
+                    .unwrap_or_else(|| short_addr(&address_checksum(addr)));
+                token_filter = Some((key, sym));
+            } else if let Some(tok) = all_tokens
+                .iter()
+                .find(|t| t.symbol.eq_ignore_ascii_case(trimmed))
+            {
+                token_filter = Some((tok.address.clone(), tok.symbol.clone()));
+            } else {
+                return format!(
+                    "❌ 无法识别参数 <code>{}</code>。\n用法：<code>/summary [1h|24h] [代币Symbol或合约地址]</code>",
+                    escape_html(trimmed)
+                );
+            }
+        }
+
         let labels = self.monitor_state.label_map_lowercase();
-        match self.db.get_period_summary(hours, &labels).await {
+        let (tok_addr, tok_sym) = match token_filter {
+            Some((a, s)) => (Some(a), Some(s)),
+            None => (None, None),
+        };
+        match self
+            .db
+            .get_period_summary_for_token(hours, &labels, tok_addr.as_deref(), tok_sym)
+            .await
+        {
             Ok(summary) => format_period_summary(&summary, false),
             Err(e) => format!("❌ 生成资金汇总失败：{}", escape_html(&e.to_string())),
         }

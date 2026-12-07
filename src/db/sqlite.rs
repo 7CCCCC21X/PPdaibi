@@ -1,10 +1,11 @@
 use crate::db::InsertTransferOutcome;
 use crate::types::{
     MonitoredToken, NewTransferEvent, NotificationRecord, QueueCounts, RecentBlockRecord,
-    StatsSummary, TransferEventRecord, TransferTypeBreakdown,
+    StatsSummary, TransferEventRecord, TransferQueryFilter, TransferTypeBreakdown,
 };
 use anyhow::{Context, Result};
-use sqlx::{Row, SqlitePool};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
+use std::collections::HashMap;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     sqlx::migrate!("./migrations/sqlite")
@@ -863,20 +864,149 @@ pub async fn get_transfers_since(
     pool: &SqlitePool,
     since_utc_secs: i64,
     limit: i64,
+    token_address: Option<&str>,
 ) -> Result<Vec<TransferEventRecord>> {
-    let rows = sqlx::query(
-        r#"
-        SELECT * FROM transfer_events
-        WHERE reorged = 0 AND block_timestamp >= ?1
-        ORDER BY block_timestamp DESC, id DESC
-        LIMIT ?2
-        "#,
-    )
-    .bind(since_utc_secs)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+    let rows = if let Some(tok) = token_address {
+        sqlx::query(
+            r#"
+            SELECT * FROM transfer_events
+            WHERE reorged = 0 AND block_timestamp >= ?1 AND LOWER(token_address) = ?2
+            ORDER BY block_timestamp DESC, id DESC
+            LIMIT ?3
+            "#,
+        )
+        .bind(since_utc_secs)
+        .bind(tok.to_ascii_lowercase())
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query(
+            r#"
+            SELECT * FROM transfer_events
+            WHERE reorged = 0 AND block_timestamp >= ?1
+            ORDER BY block_timestamp DESC, id DESC
+            LIMIT ?2
+            "#,
+        )
+        .bind(since_utc_secs)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    };
     Ok(rows.iter().map(map_transfer_row).collect())
+}
+
+pub async fn query_transfers(
+    pool: &SqlitePool,
+    filter: &TransferQueryFilter,
+) -> Result<Vec<TransferEventRecord>> {
+    if filter.watched_only && filter.watched_addresses.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut qb: QueryBuilder<Sqlite> =
+        QueryBuilder::new("SELECT * FROM transfer_events WHERE reorged = 0");
+
+    if let Some(tok) = filter.token_address.as_deref().filter(|s| !s.is_empty()) {
+        qb.push(" AND LOWER(token_address) = ");
+        qb.push_bind(tok.to_ascii_lowercase());
+    }
+    if let Some(tt) = filter.transfer_type.as_deref().filter(|s| !s.is_empty()) {
+        qb.push(" AND transfer_type = ");
+        qb.push_bind(tt.to_ascii_lowercase());
+    }
+    if filter.whale_only {
+        qb.push(" AND is_whale = 1");
+    }
+    if filter.hide_filtered {
+        qb.push(" AND filtered_out = 0");
+    }
+    if filter.watched_only {
+        qb.push(" AND (LOWER(from_address) IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for a in &filter.watched_addresses {
+                sep.push_bind(a.to_ascii_lowercase());
+            }
+        }
+        qb.push(") OR LOWER(to_address) IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for a in &filter.watched_addresses {
+                sep.push_bind(a.to_ascii_lowercase());
+            }
+        }
+        qb.push("))");
+    }
+    if let Some(q) = filter
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pattern = format!("%{}%", q.to_ascii_lowercase());
+        qb.push(" AND (LOWER(tx_hash) LIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" OR LOWER(from_address) LIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" OR LOWER(to_address) LIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" OR LOWER(token_symbol) LIKE ");
+        qb.push_bind(pattern);
+        if !filter.matched_label_addresses.is_empty() {
+            qb.push(" OR LOWER(from_address) IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for a in &filter.matched_label_addresses {
+                    sep.push_bind(a.to_ascii_lowercase());
+                }
+            }
+            qb.push(") OR LOWER(to_address) IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for a in &filter.matched_label_addresses {
+                    sep.push_bind(a.to_ascii_lowercase());
+                }
+            }
+            qb.push(")");
+        }
+        qb.push(")");
+    }
+
+    qb.push(" ORDER BY block_number DESC, log_index DESC, id DESC LIMIT ");
+    qb.push_bind(filter.limit.clamp(1, 200));
+
+    let rows = qb.build().fetch_all(pool).await?;
+    Ok(rows.iter().map(map_transfer_row).collect())
+}
+
+pub async fn get_notification_statuses_for_keys(
+    pool: &SqlitePool,
+    dedupe_keys: &[String],
+) -> Result<HashMap<String, (String, Option<String>)>> {
+    if dedupe_keys.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        "SELECT dedupe_key, status, last_error FROM notification_queue WHERE dedupe_key IN (",
+    );
+    {
+        let mut sep = qb.separated(", ");
+        for k in dedupe_keys {
+            sep.push_bind(k.as_str());
+        }
+    }
+    qb.push(")");
+    let rows = qb.build().fetch_all(pool).await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let k: String = r.get("dedupe_key");
+        let st: String = r.get("status");
+        let err: Option<String> = r.get("last_error");
+        out.insert(k, (st, err));
+    }
+    Ok(out)
 }
 
 pub async fn clear_dead_letter_notifications(pool: &SqlitePool) -> Result<u64> {

@@ -503,8 +503,9 @@ pub fn format_help_message() -> String {
      /test — 全链路自检并向目标群发送一条模拟测试通知\n\
      /status — 查看运行状态、RPC 节点、区块同步与队列\n\
      /stats — 查看监控统计与类型分布\n\
-     /summary [1h|24h] — 查看近 1h/24h 买卖资金汇总与 Top 5 活跃地址\n\
+     /summary [1h|24h] [代币Symbol或合约] — 查看近 1h/24h 买卖资金汇总与 Top 5 活跃地址\n\
      /recent — 查看最近 10 笔转账\n\
+     /chatid — 查看当前会话准确 Chat ID 与通知目标配置\n\
      /start — 启动并查看机器人摘要\n\n\
      <b>🪙 代币管理与历史回溯</b>\n\
      /token — 查看当前监控代币详细信息与价格\n\
@@ -614,10 +615,18 @@ pub fn format_address_rules(rules: &[AddressRule]) -> String {
 }
 
 pub fn format_period_summary(s: &PeriodSummary, is_scheduled: bool) -> String {
+    let scope = s
+        .token_symbol
+        .as_deref()
+        .map(|sym| format!("{} · ", escape_html(sym)))
+        .unwrap_or_default();
     let title = if is_scheduled {
-        format!("🗞 <b>BSC 监控定时资金简报（近 {} 小时）</b>", s.hours)
+        format!(
+            "🗞 <b>BSC 监控定时资金简报（{scope}近 {} 小时）</b>",
+            s.hours
+        )
     } else {
-        format!("💰 <b>BSC 监控资金汇总（近 {} 小时）</b>", s.hours)
+        format!("💰 <b>BSC 监控资金汇总（{scope}近 {} 小时）</b>", s.hours)
     };
 
     let format_top_list = |items: &[crate::types::TopAddressStat]| -> String {

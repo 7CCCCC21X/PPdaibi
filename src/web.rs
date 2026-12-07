@@ -8,7 +8,7 @@ use crate::telegram::TelegramSendOutcome;
 use crate::types::{
     address_checksum, address_key, format_daily_report_hours, format_notify_types_csv,
     parse_address, parse_daily_report_hours, parse_notify_types, AddressRule, PeriodSummary,
-    TransferType, ALL_TRANSFER_TYPES, BSC_CHAIN_ID,
+    TransferQueryFilter, TransferType, ALL_TRANSFER_TYPES, BSC_CHAIN_ID,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -194,8 +194,13 @@ async fn api_overview(State(st): State<HealthState>) -> Json<Value> {
     let watched_count = rules.iter().filter(|r| r.is_watched).count();
     let ignored_count = rules.iter().filter(|r| r.is_ignored).count();
 
+    let server_now = Utc::now().timestamp();
+
     Json(json!({
         "chain_id": BSC_CHAIN_ID,
+        "server_time": server_now,
+        "server_time_beijing": format_beijing_time(server_now),
+        "telegram_chat_id": st.cfg.telegram_chat_id,
         "uptime_secs": st.started_at.elapsed().as_secs(),
         "paused": st.monitor_state.is_paused(),
         "min_transfer_amount": st.monitor_state.min_transfer_amount(),
@@ -264,6 +269,8 @@ struct TokenView {
     min_transfer_amount: Option<String>,
     enabled: bool,
     price_usd: Option<String>,
+    price_updated_at: Option<i64>,
+    price_age_secs: Option<i64>,
     event_count: i64,
 }
 
@@ -277,17 +284,16 @@ async fn api_tokens(
         )
     })?;
 
+    let now_secs = Utc::now().timestamp();
     let mut out = Vec::with_capacity(tokens.len());
     for t in tokens {
-        let price_usd = if let Ok(addr) = t.parsed_address() {
-            st.enrichment
-                .get_market_data(addr)
-                .await
-                .price_usd
-                .map(|p| p.normalize().to_string())
+        let (price_usd, price_updated_at) = if let Ok(addr) = t.parsed_address() {
+            let m = st.enrichment.get_market_data(addr).await;
+            (m.price_usd.map(|p| p.normalize().to_string()), m.fetched_at)
         } else {
-            None
+            (None, None)
         };
+        let price_age_secs = price_updated_at.map(|ts| now_secs.saturating_sub(ts));
         let event_count = st.db.count_events_for_token(&t.address).await.unwrap_or(0);
         out.push(TokenView {
             address: t.address,
@@ -298,6 +304,8 @@ async fn api_tokens(
             min_transfer_amount: t.min_transfer_amount,
             enabled: t.enabled,
             price_usd,
+            price_updated_at,
+            price_age_secs,
             event_count,
         });
     }
@@ -307,6 +315,16 @@ async fn api_tokens(
 #[derive(Deserialize)]
 struct TransfersQuery {
     limit: Option<i64>,
+    token: Option<String>,
+    #[serde(alias = "type")]
+    transfer_type: Option<String>,
+    q: Option<String>,
+    #[serde(default)]
+    whale_only: bool,
+    #[serde(default)]
+    watched_only: bool,
+    #[serde(default)]
+    hide_filtered: bool,
 }
 
 #[derive(Serialize)]
@@ -335,19 +353,86 @@ struct TransferView {
     source: String,
     notified: bool,
     filtered_out: bool,
+    /// Real Telegram notification status from notification_queue:
+    /// "sent" | "pending" | "sending" | "dead_letter" | "filtered" | "not_queued"
+    delivery_status: String,
+    delivery_error: Option<String>,
 }
 
 async fn api_transfers(
     State(st): State<HealthState>,
     Query(q): Query<TransfersQuery>,
 ) -> Result<Json<Vec<TransferView>>, (StatusCode, Json<Value>)> {
-    let limit = q.limit.unwrap_or(50).clamp(1, 100);
-    let rows = st.db.get_recent_transfers(limit).await.map_err(|e| {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let all_rules = st.monitor_state.all_address_rules();
+    let watched_addresses: Vec<String> = all_rules
+        .iter()
+        .filter(|r| r.is_watched)
+        .map(|r| r.address.clone())
+        .collect();
+
+    let clean_query =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+    let matched_label_addresses: Vec<String> = match &clean_query {
+        Some(needle) => {
+            let needle_low = needle.to_ascii_lowercase();
+            all_rules
+                .iter()
+                .filter(|r| {
+                    r.label
+                        .as_deref()
+                        .is_some_and(|l| l.to_ascii_lowercase().contains(&needle_low))
+                })
+                .map(|r| r.address.clone())
+                .collect()
+        }
+        None => Vec::new(),
+    };
+
+    let token_address = q
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let transfer_type = q
+        .transfer_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+
+    let filter = TransferQueryFilter {
+        limit,
+        token_address,
+        transfer_type,
+        query: clean_query,
+        matched_label_addresses,
+        whale_only: q.whale_only,
+        watched_only: q.watched_only,
+        watched_addresses,
+        hide_filtered: q.hide_filtered,
+    };
+
+    let rows = st.db.query_transfers(&filter).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("查询转账记录失败: {e}") })),
         )
     })?;
+
+    let dedupe_keys: Vec<String> = rows
+        .iter()
+        .map(|r| format!("transfer:{}:{}", r.tx_hash, r.log_index))
+        .collect();
+    let delivery_map = st
+        .db
+        .get_notification_statuses_for_keys(&dedupe_keys)
+        .await
+        .unwrap_or_default();
 
     let views = rows
         .into_iter()
@@ -366,6 +451,15 @@ async fn api_transfers(
                 .and_then(|a| st.monitor_state.get_address_rule(&a));
             let is_watched = from_rule.as_ref().is_some_and(|x| x.is_watched)
                 || to_rule.as_ref().is_some_and(|x| x.is_watched);
+
+            let key = format!("transfer:{}:{}", r.tx_hash, r.log_index);
+            let (delivery_status, delivery_error) = match delivery_map.get(&key) {
+                Some((status, err)) => (status.clone(), err.clone()),
+                None if r.filtered_out => ("filtered".to_string(), None),
+                None if r.notified => ("sent".to_string(), None),
+                None => ("not_queued".to_string(), None),
+            };
+
             TransferView {
                 id: r.id,
                 tx_hash: r.tx_hash,
@@ -391,6 +485,8 @@ async fn api_transfers(
                 source: r.source,
                 notified: r.notified,
                 filtered_out: r.filtered_out,
+                delivery_status,
+                delivery_error,
             }
         })
         .collect();
@@ -656,10 +752,40 @@ async fn api_control_send_test(
     }
 }
 
+fn strip_html_preview(html: &str, max_chars: usize) -> String {
+    let mut plain = String::with_capacity(html.len().min(max_chars * 2));
+    let mut in_tag = false;
+    let mut prev_space = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if in_tag => {}
+            c if c.is_whitespace() => {
+                if !prev_space && !plain.is_empty() {
+                    plain.push(' ');
+                    prev_space = true;
+                }
+            }
+            c => {
+                plain.push(c);
+                prev_space = false;
+            }
+        }
+        if plain.chars().count() >= max_chars {
+            plain.push('…');
+            break;
+        }
+    }
+    plain.trim().to_string()
+}
+
 #[derive(Serialize)]
 struct DeadLetterView {
     id: i64,
     dedupe_key: String,
+    chat_id: String,
+    message_preview: String,
     attempt_count: i32,
     ambiguous_count: i32,
     last_error: Option<String>,
@@ -681,6 +807,8 @@ async fn api_queue_failed(
         .map(|r| DeadLetterView {
             id: r.id,
             dedupe_key: r.dedupe_key,
+            chat_id: r.chat_id,
+            message_preview: strip_html_preview(&r.message_html, 90),
             attempt_count: r.attempt_count,
             ambiguous_count: r.ambiguous_count,
             last_error: r.last_error,
@@ -729,6 +857,7 @@ async fn api_control_clear_dead(
 #[derive(Deserialize)]
 struct SummaryQuery {
     hours: Option<u32>,
+    token: Option<String>,
 }
 
 async fn api_summary(
@@ -737,9 +866,19 @@ async fn api_summary(
 ) -> Result<Json<PeriodSummary>, (StatusCode, Json<Value>)> {
     let hours = q.hours.unwrap_or(24).clamp(1, 168);
     let labels = st.monitor_state.label_map_lowercase();
+    let tok_addr = q
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let tok_sym = match &tok_addr {
+        Some(a) => st.db.get_token(a).await.ok().flatten().map(|t| t.symbol),
+        None => None,
+    };
     let summary = st
         .db
-        .get_period_summary(hours, &labels)
+        .get_period_summary_for_token(hours, &labels, tok_addr.as_deref(), tok_sym)
         .await
         .map_err(|e| {
             (

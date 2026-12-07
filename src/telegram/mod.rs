@@ -371,6 +371,7 @@ impl TelegramClient {
             { "command": "report", "description": "设置定时简报时间 (/report 09,21 或 off)" },
             { "command": "add", "description": "添加监控代币 (/add 合约地址)" },
             { "command": "remove", "description": "删除监控代币 (/remove 合约地址)" },
+            { "command": "chatid", "description": "查看当前会话 Chat ID（排查推送目标）" },
             { "command": "start", "description": "启动机器人并查看摘要" },
             { "command": "help", "description": "查看帮助信息" }
         ]);

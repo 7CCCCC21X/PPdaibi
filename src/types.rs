@@ -501,6 +501,8 @@ pub struct TopAddressStat {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PeriodSummary {
     pub hours: u32,
+    pub token_address: Option<String>,
+    pub token_symbol: Option<String>,
     pub total_events: i64,
     pub buy_count: i64,
     pub sell_count: i64,
@@ -514,6 +516,24 @@ pub struct PeriodSummary {
     pub total_usd_volume: String,
     pub top_senders: Vec<TopAddressStat>,
     pub top_receivers: Vec<TopAddressStat>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TransferQueryFilter {
+    pub limit: i64,
+    /// Lowercase 0x token contract address filter
+    pub token_address: Option<String>,
+    /// Canonical transfer_type ("buy", "sell", "transfer", "mint", "burn", "unknown")
+    pub transfer_type: Option<String>,
+    /// Lowercase substring query matched against tx_hash, addresses, token_symbol
+    pub query: Option<String>,
+    /// Lowercase addresses whose address_rules label matched `query`
+    pub matched_label_addresses: Vec<String>,
+    pub whale_only: bool,
+    pub watched_only: bool,
+    /// Lowercase addresses currently marked `is_watched = true`
+    pub watched_addresses: Vec<String>,
+    pub hide_filtered: bool,
 }
 
 pub const ALL_TRANSFER_TYPES: [TransferType; 6] = [
