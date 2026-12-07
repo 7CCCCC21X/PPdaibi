@@ -4,13 +4,44 @@
   const STORAGE_KEY = "bsc_monitor_web_admin_token";
   const ALL_TYPES = ["buy", "sell", "transfer", "mint", "burn", "unknown"];
   const VALID_TYPES = new Set(ALL_TYPES);
-  const VALID_LIMITS = new Set([20, 50, 100, 200]);
+  const VALID_LIMITS = new Set([30, 50, 100, 200]);
   const VALID_VIEWS = new Set(["feed", "analytics", "addresses", "control", "health"]);
   const WRITABLE_VIEWS = new Set(["addresses", "control", "health"]);
   const ETH_ADDR_RE = /^0x[a-f0-9]{40}$/i;
 
+  function readStoredToken() {
+    try {
+      return sessionStorage.getItem(STORAGE_KEY) || localStorage.getItem(STORAGE_KEY) || "";
+    } catch {
+      return "";
+    }
+  }
+
+  function saveStoredToken(token, remember) {
+    try {
+      sessionStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(STORAGE_KEY);
+      if (remember) {
+        localStorage.setItem(STORAGE_KEY, token);
+      } else {
+        sessionStorage.setItem(STORAGE_KEY, token);
+      }
+    } catch {
+      // Ignore storage quota / private mode restrictions
+    }
+  }
+
+  function clearStoredToken() {
+    try {
+      sessionStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
   const state = {
-    adminToken: localStorage.getItem(STORAGE_KEY) || "",
+    adminToken: readStoredToken(),
     authConfigured: false,
     unlocked: false,
     paused: false,
@@ -119,15 +150,15 @@
   const EXT_ICON_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>`;
 
   function renderTokenSitePills(addr, stopDrawer = false) {
-    const safe = escapeHtml(addr);
+    const enc = encodeURIComponent(String(addr || ""));
     const stop = stopDrawer ? ` data-stop-drawer="1"` : "";
     return `
       <span class="site-links-row">
-        <a class="site-link-pill" href="https://bscscan.com/token/${safe}" target="_blank" rel="noopener noreferrer"${stop}>BscScan</a>
-        <a class="site-link-pill" href="https://dexscreener.com/bsc/${safe}" target="_blank" rel="noopener noreferrer"${stop}>DexScreener</a>
-        <a class="site-link-pill" href="https://gmgn.ai/bsc/token/${safe}" target="_blank" rel="noopener noreferrer"${stop}>GMGN</a>
-        <a class="site-link-pill" href="https://ave.ai/token/${safe}-bsc" target="_blank" rel="noopener noreferrer"${stop}>Ave.ai</a>
-        <a class="site-link-pill" href="https://pancakeswap.finance/swap?chain=bsc&outputCurrency=${safe}" target="_blank" rel="noopener noreferrer"${stop}>Pancake</a>
+        <a class="site-link-pill" href="https://bscscan.com/token/${enc}" target="_blank" rel="noopener noreferrer"${stop}>BscScan</a>
+        <a class="site-link-pill" href="https://dexscreener.com/bsc/${enc}" target="_blank" rel="noopener noreferrer"${stop}>DexScreener</a>
+        <a class="site-link-pill" href="https://gmgn.ai/bsc/token/${enc}" target="_blank" rel="noopener noreferrer"${stop}>GMGN</a>
+        <a class="site-link-pill" href="https://ave.ai/token/${enc}-bsc" target="_blank" rel="noopener noreferrer"${stop}>Ave.ai</a>
+        <a class="site-link-pill" href="https://pancakeswap.finance/swap?chain=bsc&outputCurrency=${enc}" target="_blank" rel="noopener noreferrer"${stop}>Pancake</a>
       </span>
     `;
   }
@@ -582,7 +613,7 @@
       // not on transient network hiccups or server restarts.
       if (e && (e.status === 401 || e.status === 403)) {
         state.adminToken = "";
-        localStorage.removeItem(STORAGE_KEY);
+        clearStoredToken();
       }
     }
     updateAuthUI();
@@ -594,16 +625,23 @@
       toast("请输入 WEB_ADMIN_TOKEN", "warn");
       return;
     }
+    const remember = Boolean($("chk-remember-token")?.checked);
     await withButtonBusy($("btn-modal-submit"), "验证中...", async () => {
       const prev = state.adminToken;
       state.adminToken = token;
       try {
         await apiFetch("/api/auth/verify", { method: "POST" });
-        localStorage.setItem(STORAGE_KEY, token);
+        saveStoredToken(token, remember);
         state.unlocked = true;
         closeModal("auth-modal");
         updateAuthUI();
-        toast("控制权限已解锁", "ok");
+        toast(remember ? "控制权限已解锁（本设备记住）" : "控制权限已解锁（关闭标签页后自动锁定）", "ok");
+        // Immediately refresh unmasked Chat IDs & dead-letter diagnostics
+        const refreshTasks = [refreshAll(true)];
+        if (state.activeView === "health") {
+          refreshTasks.push(loadDeadLetters(), runActiveDiagnostics(true, false));
+        }
+        await Promise.all(refreshTasks);
       } catch (e) {
         state.adminToken = prev;
         toast(e.message || "密码验证失败", "err");
@@ -734,6 +772,10 @@
 
     $("kpi-notify-state").textContent = data.paused ? "已暂停" : "监听提醒中";
     $("kpi-notify-state").style.color = data.paused ? "var(--warn)" : "var(--ok)";
+    const notifyDot = $("kpi-notify-dot");
+    if (notifyDot) {
+      notifyDot.className = data.paused ? "status-dot warn" : "status-dot ok";
+    }
     $("kpi-min-amount").textContent = data.min_transfer_amount || "0";
 
     $("kpi-queue-sent").textContent = formatInt(data.stats.notifications_sent);
@@ -759,7 +801,9 @@
       : "当前已开启，链上捕获符合条件的转账后立即推送";
 
     if (data.telegram_chat_id) {
-      $("test-chat-desc").textContent = `当前默认目标 Chat：${data.telegram_chat_id}（可在下方临时填其他数字 ID 实测）`;
+      $("test-chat-desc").textContent = data.chat_id_masked
+        ? `当前默认目标 Chat：${data.telegram_chat_id}（已脱敏，解锁后显示完整 ID）`
+        : `当前默认目标 Chat：${data.telegram_chat_id}（可在下方临时填其他数字 ID 实测）`;
     }
 
     const minInput = $("input-min-amount");
@@ -877,14 +921,22 @@
       ribbonEl.style.display = "flex";
       ribbonEl.innerHTML = enabledTokens
         .map((t) => {
+          const encAddr = encodeURIComponent(t.checksum_address);
+          const lowAddr = t.address.toLowerCase();
+          const isFiltered = state.feedFilters.token === lowAddr;
+          const avatarTxt = escapeHtml(String(t.symbol || "T").slice(0, 2).toUpperCase());
           const priceHtml = t.price_usd
             ? `<span class="token-ribbon-price mono">$${escapeHtml(t.price_usd)} USD</span>`
             : `<span class="panel-sub">暂无行情</span>`;
           return `
-            <div class="token-ribbon-item">
-              <span class="token-ribbon-sym">${escapeHtml(t.symbol)}</span>
+            <div class="token-ribbon-item ${isFiltered ? "is-filtered" : ""}" data-ribbon-token="${escapeHtml(lowAddr)}">
+              <button class="token-ribbon-sym-btn" type="button" data-action="ribbon-filter-token" data-addr="${escapeHtml(lowAddr)}" title="${isFiltered ? "点击取消按此代币筛选" : `点击在流水表中仅看 ${escapeHtml(t.symbol)}`}">
+                <span class="token-avatar">${avatarTxt}</span>
+                <span class="token-ribbon-sym">${escapeHtml(t.symbol)}</span>
+              </button>
               ${priceHtml}
-              <a class="token-addr-link mono" href="https://bscscan.com/token/${escapeHtml(t.checksum_address)}" target="_blank" rel="noopener noreferrer" title="点击在 BscScan 查看 ${escapeHtml(t.symbol)} 合约 (${escapeHtml(t.checksum_address)})">
+              <span class="ribbon-sep" aria-hidden="true"></span>
+              <a class="token-addr-link mono" href="https://bscscan.com/token/${encAddr}" target="_blank" rel="noopener noreferrer" title="点击在 BscScan 查看 ${escapeHtml(t.symbol)} 合约 (${escapeHtml(t.checksum_address)})">
                 <span>${escapeHtml(shortAddr(t.checksum_address))}</span>${EXT_ICON_SVG}
               </a>
               <button class="copy-chip" type="button" data-copy="${escapeHtml(t.checksum_address)}" data-label="合约地址">复制</button>
@@ -903,6 +955,7 @@
 
     gridEl.innerHTML = tokens
       .map((t) => {
+        const encAddr = encodeURIComponent(t.checksum_address);
         const badge = t.enabled
           ? `<span class="badge badge-buy">监控中</span>`
           : `<span class="badge badge-unknown">已停用</span>`;
@@ -927,7 +980,7 @@
               ${badge}
             </div>
             <div class="token-addr-box mono">
-              <a class="token-addr-link" style="background:transparent;border:none;padding:0;" href="https://bscscan.com/token/${escapeHtml(t.checksum_address)}" target="_blank" rel="noopener noreferrer" title="点击在 BscScan 查看代币合约">
+              <a class="token-addr-link" style="background:transparent;border:none;padding:0;" href="https://bscscan.com/token/${encAddr}" target="_blank" rel="noopener noreferrer" title="点击在 BscScan 查看代币合约">
                 <span>${escapeHtml(t.checksum_address)}</span>${EXT_ICON_SVG}
               </a>
               <button class="copy-chip" type="button" data-copy="${escapeHtml(t.checksum_address)}" data-label="合约地址">复制</button>
@@ -991,26 +1044,56 @@
     return `/api/transfers?${p.toString()}`;
   }
 
+  function hasActiveFeedFilters() {
+    const f = state.feedFilters;
+    return Boolean(f.q.trim() || f.token || f.type || f.whaleOnly || f.watchedOnly || f.hideFiltered);
+  }
+
   function renderTransfers(newKeys = new Set()) {
     const tbody = $("transfers-tbody");
     const rows = state.transfers || [];
     syncFeedFilterControls();
 
+    // Sync ribbon active token filter highlight
+    document.querySelectorAll("#token-ribbon .token-ribbon-item").forEach((el) => {
+      el.classList.toggle("is-filtered", el.dataset.ribbonToken === state.feedFilters.token);
+    });
+
     $("transfers-meta").textContent = `服务端返回 ${rows.length} 笔（上限 ${state.feedFilters.limit} 条）· 点击任意行查看完整快照余额、投递状态与快捷打标`;
 
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-state">暂无符合当前筛选条件的链上转账记录</td></tr>`;
+      const clearBtn = hasActiveFeedFilters()
+        ? `<button class="btn btn-sm btn-primary-soft" type="button" data-action="clear-all-filters">清除筛选条件</button>`
+        : "";
+      tbody.innerHTML = `
+        <tr>
+          <td colspan="6" class="empty-state">
+            <div class="empty-state-inner">
+              <svg class="empty-state-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <span>${hasActiveFeedFilters() ? "当前筛选条件下暂无匹配的链上转账记录" : "暂无捕获的链上转账记录，正在实时监听 BSC 区块…"}</span>
+              ${clearBtn}
+            </div>
+          </td>
+        </tr>
+      `;
       return;
     }
 
     tbody.innerHTML = rows
       .map((r) => {
         const key = `${r.tx_hash}:${r.log_index}`;
-        const flashCls = newKeys.has(key) ? "is-new" : "";
-        const typeCls = `badge-${escapeHtml(r.transfer_type || "unknown")}`;
+        const rowClasses = [];
+        if (newKeys.has(key)) rowClasses.push("is-new");
+        if (r.is_whale) rowClasses.push("is-whale");
         const isWatched = Boolean(r.is_watched);
+        if (isWatched) rowClasses.push("is-watched");
+        const typeCls = `badge-${escapeHtml(r.transfer_type || "unknown")}`;
         const fromLabel = r.from_label || null;
         const toLabel = r.to_label || null;
+        const encTok = encodeURIComponent(r.token_address);
+        const encFrom = encodeURIComponent(r.from_address);
+        const encTo = encodeURIComponent(r.to_address);
+        const encTx = encodeURIComponent(r.tx_hash);
 
         const watchedHtml = isWatched ? `<span class="badge badge-watched">重点</span>` : "";
         const whaleHtml = r.is_whale ? `<span class="badge badge-whale">大额</span>` : "";
@@ -1030,7 +1113,7 @@
         const deliveryCompact = formatDeliveryBadge(r, true);
 
         return `
-          <tr class="${flashCls}" data-tx-key="${escapeHtml(key)}" tabindex="0" aria-label="查看 ${escapeHtml(r.token_symbol)} ${escapeHtml(r.amount_formatted)} 转账详情">
+          <tr class="${rowClasses.join(" ")}" data-tx-key="${escapeHtml(key)}" tabindex="0" aria-label="查看 ${escapeHtml(r.token_symbol)} ${escapeHtml(r.amount_formatted)} 转账详情">
             <td class="mono" style="white-space:nowrap;">
               <div>${escapeHtml(r.time_beijing)}</div>
               <div style="font-size:11px;color:var(--text-muted);">${escapeHtml(rel)} · ${srcTag} · ${deliveryCompact}</div>
@@ -1039,21 +1122,21 @@
               <span class="badge ${typeCls}">${escapeHtml(r.transfer_type_zh)}</span>${watchedHtml}${whaleHtml}
             </td>
             <td class="amount-main mono">
-              ${escapeHtml(r.amount_formatted)} <a class="token-sym-link" href="https://bscscan.com/token/${escapeHtml(r.token_address)}" target="_blank" rel="noopener noreferrer" data-stop-drawer="1" title="在 BscScan 查看 ${escapeHtml(r.token_symbol)} 合约">${escapeHtml(r.token_symbol)}</a>
+              ${escapeHtml(r.amount_formatted)} <a class="token-sym-link" href="https://bscscan.com/token/${encTok}" target="_blank" rel="noopener noreferrer" data-stop-drawer="1" title="在 BscScan 查看 ${escapeHtml(r.token_symbol)} 合约">${escapeHtml(r.token_symbol)}</a>
               ${usdHtml}
             </td>
             <td>
               <div class="addr-stack mono">
                 <div class="addr-row">
-                  <span class="addr-tag">出</span>
+                  <span class="addr-tag out">出</span>
                   ${fromLabelHtml}
-                  <a href="https://bscscan.com/address/${escapeHtml(r.from_address)}" target="_blank" rel="noopener noreferrer" data-stop-drawer="1" title="${escapeHtml(r.from_address)}">${escapeHtml(shortAddr(r.from_address))}</a>
+                  <a href="https://bscscan.com/address/${encFrom}" target="_blank" rel="noopener noreferrer" data-stop-drawer="1" title="${escapeHtml(r.from_address)}">${escapeHtml(shortAddr(r.from_address))}</a>
                   <button class="copy-chip" type="button" data-copy="${escapeHtml(r.from_address)}" data-label="转出地址" data-stop-drawer="1">复制</button>
                 </div>
                 <div class="addr-row">
-                  <span class="addr-tag">入</span>
+                  <span class="addr-tag in">入</span>
                   ${toLabelHtml}
-                  <a href="https://bscscan.com/address/${escapeHtml(r.to_address)}" target="_blank" rel="noopener noreferrer" data-stop-drawer="1" title="${escapeHtml(r.to_address)}">${escapeHtml(shortAddr(r.to_address))}</a>
+                  <a href="https://bscscan.com/address/${encTo}" target="_blank" rel="noopener noreferrer" data-stop-drawer="1" title="${escapeHtml(r.to_address)}">${escapeHtml(shortAddr(r.to_address))}</a>
                   <button class="copy-chip" type="button" data-copy="${escapeHtml(r.to_address)}" data-label="接收地址" data-stop-drawer="1">复制</button>
                 </div>
               </div>
@@ -1063,9 +1146,9 @@
               <div style="font-size:11px;color:var(--text-muted);">${formatInt(r.detect_latency_ms)} ms</div>
             </td>
             <td class="col-hide-sm" style="white-space:nowrap;">
-              <a href="https://bscscan.com/tx/${escapeHtml(r.tx_hash)}" target="_blank" rel="noopener noreferrer" data-stop-drawer="1">交易</a>
+              <a href="https://bscscan.com/tx/${encTx}" target="_blank" rel="noopener noreferrer" data-stop-drawer="1">交易</a>
               <span style="color:var(--text-muted);margin:0 4px;">·</span>
-              <a href="https://dexscreener.com/bsc/${escapeHtml(r.token_address)}" target="_blank" rel="noopener noreferrer" data-stop-drawer="1">行情</a>
+              <a href="https://dexscreener.com/bsc/${encTok}" target="_blank" rel="noopener noreferrer" data-stop-drawer="1">行情</a>
             </td>
           </tr>
         `;
@@ -1168,7 +1251,7 @@
           <button class="copy-chip" type="button" data-copy="${escapeHtml(r.token_address)}" data-label="代币合约">复制合约</button>
         </div>
         <div class="detail-v mono" style="font-size:12px;margin-bottom:8px;">
-          <a class="token-addr-link" href="https://bscscan.com/token/${escapeHtml(r.token_address)}" target="_blank" rel="noopener noreferrer" title="点击在 BscScan 查看代币合约">
+          <a class="token-addr-link" href="https://bscscan.com/token/${encodeURIComponent(r.token_address)}" target="_blank" rel="noopener noreferrer" title="点击在 BscScan 查看代币合约">
             <span>${escapeHtml(r.token_address)}</span>${EXT_ICON_SVG}
           </a>
         </div>
@@ -1211,9 +1294,9 @@
       </div>
 
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px;">
-        <a class="btn btn-primary btn-sm" href="https://bscscan.com/tx/${escapeHtml(r.tx_hash)}" target="_blank" rel="noopener noreferrer">BscScan 交易</a>
-        <a class="btn btn-sm" href="https://bscscan.com/address/${escapeHtml(r.from_address)}" target="_blank" rel="noopener noreferrer">转出地址</a>
-        <a class="btn btn-sm" href="https://bscscan.com/address/${escapeHtml(r.to_address)}" target="_blank" rel="noopener noreferrer">接收地址</a>
+        <a class="btn btn-primary btn-sm" href="https://bscscan.com/tx/${encodeURIComponent(r.tx_hash)}" target="_blank" rel="noopener noreferrer">BscScan 交易</a>
+        <a class="btn btn-sm" href="https://bscscan.com/address/${encodeURIComponent(r.from_address)}" target="_blank" rel="noopener noreferrer">转出地址</a>
+        <a class="btn btn-sm" href="https://bscscan.com/address/${encodeURIComponent(r.to_address)}" target="_blank" rel="noopener noreferrer">接收地址</a>
       </div>
     `;
     drawerEl.classList.add("open");
@@ -1238,7 +1321,7 @@
             <div style="display:flex;align-items:center;gap:7px;min-width:0;flex-wrap:wrap;">
               <span class="rank-idx mono">${idx + 1}</span>
               ${lbl}
-              <a class="mono" href="https://bscscan.com/address/${escapeHtml(item.address)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(item.address)}">${escapeHtml(shortAddr(item.address))}</a>
+              <a class="mono" href="https://bscscan.com/address/${encodeURIComponent(item.address)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(item.address)}">${escapeHtml(shortAddr(item.address))}</a>
               <button class="copy-chip" type="button" data-copy="${escapeHtml(item.address)}" data-label="地址">复制</button>
               <button class="btn btn-sm btn-ghost" style="height:24px;padding:0 7px;font-size:11px;" type="button" data-action="inspect-addr-feed" data-addr="${escapeHtml(item.address)}">查流水</button>
             </div>
@@ -1264,6 +1347,29 @@
     $("sum-sell-cnt").textContent = `${formatInt(s.sell_count)} 笔卖出`;
     $("sum-total-usd").textContent = s.total_usd_volume || "$0.00";
     $("sum-other-cnt").textContent = `转账 ${formatInt(s.transfer_count)} · 铸造 ${formatInt(s.mint_count)} · 销毁 ${formatInt(s.burn_count)} · 未知 ${formatInt(s.unknown_count)}`;
+
+    const netPill = $("sum-net-flow-pill");
+    const buyBar = $("flow-buy-bar");
+    const sellBar = $("flow-sell-bar");
+    const buyLbl = $("sum-buy-pct-label");
+    const sellLbl = $("sum-sell-pct-label");
+    const netText = s.net_flow_usd || "$0.00";
+    const sign = Number(s.net_flow_sign || 0);
+    netPill.textContent = sign > 0 ? `净买入 ${netText}` : sign < 0 ? `净卖出 ${netText}` : `净流向 ${netText}`;
+    netPill.className = `badge mono ${sign > 0 ? "badge-buy" : sign < 0 ? "badge-sell" : "badge-unknown"}`;
+    if (typeof s.buy_ratio_pct === "number" && Number.isFinite(s.buy_ratio_pct)) {
+      const buyPct = Math.max(0, Math.min(100, s.buy_ratio_pct));
+      const sellPct = Math.max(0, 100 - buyPct);
+      buyBar.style.width = `${buyPct.toFixed(1)}%`;
+      sellBar.style.width = `${sellPct.toFixed(1)}%`;
+      buyLbl.textContent = `买入占比 ${buyPct.toFixed(1)}% (${s.buy_usd_total || "$0.00"})`;
+      sellLbl.textContent = `卖出占比 ${sellPct.toFixed(1)}% (${s.sell_usd_total || "$0.00"})`;
+    } else {
+      buyBar.style.width = "50%";
+      sellBar.style.width = "50%";
+      buyLbl.textContent = "买入占比 暂无估值数据";
+      sellLbl.textContent = "卖出占比 暂无估值数据";
+    }
 
     renderRankList("top-senders-list", s.top_senders || []);
     renderRankList("top-receivers-list", s.top_receivers || []);
@@ -1459,17 +1565,22 @@
         : `Bot · ${r.telegram_latency_ms} ms`
       : escapeHtml(r.telegram_error || "连接异常");
     const tgChatSub = r.telegram_chat_id
-      ? `<div class="diag-tile-sub mono"><span>推送目标：${escapeHtml(r.telegram_chat_id)}</span><button class="copy-chip" type="button" data-copy="${escapeHtml(r.telegram_chat_id)}" data-label="Chat ID">复制</button></div>`
+      ? `<div class="diag-tile-sub mono"><span>推送目标：${escapeHtml(r.telegram_chat_id)}</span>${
+          r.chat_id_masked
+            ? `<span class="chatid-masked-note">（解锁后显示完整 ID）</span>`
+            : `<button class="copy-chip" type="button" data-copy="${escapeHtml(r.telegram_chat_id)}" data-label="Chat ID">复制</button>`
+        }</div>`
       : "";
     const whDesc = r.telegram_webhook_url
       ? `冲突：${r.telegram_webhook_url}`
       : "无 Webhook 冲突";
 
+    const encTokenAddr = r.token_address ? encodeURIComponent(r.token_address) : "";
     const tokenAddrSub = r.token_address
       ? `<div class="diag-tile-sub mono">
-           <a class="token-addr-link" style="font-size:11px;padding:1px 6px;" href="https://bscscan.com/token/${escapeHtml(r.token_address)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(r.token_address)}">${escapeHtml(shortAddr(r.token_address))} ${EXT_ICON_SVG}</a>
-           <a class="site-link-pill" style="height:21px;font-size:11px;" href="https://dexscreener.com/bsc/${escapeHtml(r.token_address)}" target="_blank" rel="noopener noreferrer">DexScreener</a>
-           <a class="site-link-pill" style="height:21px;font-size:11px;" href="https://gmgn.ai/bsc/token/${escapeHtml(r.token_address)}" target="_blank" rel="noopener noreferrer">GMGN</a>
+           <a class="token-addr-link" style="font-size:11px;padding:1px 6px;" href="https://bscscan.com/token/${encTokenAddr}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(r.token_address)}">${escapeHtml(shortAddr(r.token_address))} ${EXT_ICON_SVG}</a>
+           <a class="site-link-pill" style="height:21px;font-size:11px;" href="https://dexscreener.com/bsc/${encTokenAddr}" target="_blank" rel="noopener noreferrer">DexScreener</a>
+           <a class="site-link-pill" style="height:21px;font-size:11px;" href="https://gmgn.ai/bsc/token/${encTokenAddr}" target="_blank" rel="noopener noreferrer">GMGN</a>
          </div>`
       : "";
 
@@ -1535,8 +1646,9 @@
     el.innerHTML = items
       .map((d) => {
         const cid = String(d.chat_id || "").trim();
+        const isMasked = Boolean(d.chat_id_masked) || cid.includes("***");
         let quickFixes = "";
-        if (/^-(?!100)\d{8,12}$/.test(cid)) {
+        if (!isMasked && /^-(?!100)\d{8,12}$/.test(cid)) {
           const pos = cid.slice(1);
           quickFixes = `
             <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;">
@@ -1548,15 +1660,27 @@
         const diagHtml = d.diagnosis_hint
           ? `<div class="dead-diagnosis">💡 <strong>智能排查建议：</strong>${escapeHtml(d.diagnosis_hint)}${quickFixes}</div>`
           : "";
+        const copyIdHtml =
+          cid && !isMasked
+            ? `<button class="copy-chip" type="button" data-copy="${escapeHtml(cid)}" data-label="Chat ID">复制 ID</button>`
+            : isMasked
+              ? `<span class="chatid-masked-note">解锁后可复制完整 ID</span>`
+              : "";
+        const retryOneBtn = state.authConfigured
+          ? `<button class="btn btn-sm btn-ghost" style="height:24px;padding:0 8px;font-size:11.5px;" type="button" data-action="retry-single-dead" data-id="${d.id}">重发此条</button>`
+          : "";
         return `
           <div class="dead-item">
             <div class="dead-meta-row mono">
               <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 <span>#${d.id} · ${escapeHtml(d.dedupe_key)}</span>
                 <span class="dead-chat-pill">目标 Chat: ${escapeHtml(cid || "-")}</span>
-                ${cid ? `<button class="copy-chip" type="button" data-copy="${escapeHtml(cid)}" data-label="Chat ID">复制 ID</button>` : ""}
+                ${copyIdHtml}
               </span>
-              <span>重试 ${d.attempt_count} 次 · ${escapeHtml(d.updated_at_beijing)}</span>
+              <span class="dead-actions">
+                <span>重试 ${d.attempt_count} 次 · ${escapeHtml(d.updated_at_beijing)}</span>
+                ${retryOneBtn}
+              </span>
             </div>
             ${d.message_preview ? `<div class="dead-preview">${escapeHtml(d.message_preview)}</div>` : ""}
             <div class="dead-err mono">${escapeHtml(d.last_error || "未知发送错误")}</div>
@@ -1668,7 +1792,8 @@
     btn2.disabled = true;
     btn1.textContent = "检测中...";
     try {
-      const resp = await fetch(fresh ? "/api/check?fresh=1" : "/api/check");
+      const headers = state.adminToken ? { "X-Admin-Token": state.adminToken } : {};
+      const resp = await fetch(fresh ? "/api/check?fresh=1" : "/api/check", { headers });
       const data = await resp.json();
       if (!data || typeof data.overall_status !== "string") {
         throw new Error(`检测接口返回异常响应 (HTTP ${resp.status})`);
@@ -1784,6 +1909,12 @@
     });
   }
 
+  function setFieldDirty(key, inputId, dirty) {
+    state.dirtyFields[key] = dirty;
+    const el = $(inputId);
+    if (el) el.classList.toggle("is-dirty", dirty);
+  }
+
   async function saveGlobalMin(amount, triggerBtn = $("btn-save-min")) {
     if (!ensureUnlocked()) return;
     await withButtonBusy(triggerBtn, "保存中...", async () => {
@@ -1792,7 +1923,7 @@
           method: "POST",
           body: JSON.stringify({ amount: String(amount).trim() }),
         });
-        state.dirtyFields.min = false;
+        setFieldDirty("min", "input-min-amount", false);
         toast(`已更新全局最低提醒数量为 ${res.min_transfer_amount}`, "ok");
         await refreshAll(true);
       } catch (e) {
@@ -1811,8 +1942,8 @@
           method: "POST",
           body: JSON.stringify({ usd: usd || "0", amount: amount || "0" }),
         });
-        state.dirtyFields.whaleUsd = false;
-        state.dirtyFields.whaleAmt = false;
+        setFieldDirty("whaleUsd", "input-whale-usd", false);
+        setFieldDirty("whaleAmt", "input-whale-amount", false);
         toast(
           `大额阈值已更新（USD: ${res.whale_threshold_usd || "关闭"} / 数量: ${res.whale_threshold_amount || "关闭"}）`,
           "ok"
@@ -1858,7 +1989,7 @@
           method: "POST",
           body: JSON.stringify({ hours: hours || "off" }),
         });
-        state.dirtyFields.report = false;
+        setFieldDirty("report", "input-report-hours", false);
         const list = res.daily_report_hours || [];
         toast(
           list.length
@@ -2002,6 +2133,19 @@
     });
   }
 
+  async function retrySingleDeadLetter(id, triggerBtn = null) {
+    if (!ensureUnlocked()) return;
+    await withButtonBusy(triggerBtn, "重发中...", async () => {
+      try {
+        await apiFetch(`/api/control/queue/retry/${encodeURIComponent(id)}`, { method: "POST" });
+        toast(`死信 #${id} 已重新加入发送队列（自动套用当前目标 Chat ID）`, "ok");
+        await Promise.all([refreshAll(true), loadDeadLetters()]);
+      } catch (e) {
+        handleControlError(e);
+      }
+    });
+  }
+
   async function clearDeadLetters() {
     if (!ensureUnlocked()) return;
     const cnt = state.overview?.stats?.queue?.dead_letter ?? state.deadLetters.length;
@@ -2028,7 +2172,7 @@
     if (e && e.status === 401) {
       state.unlocked = false;
       state.adminToken = "";
-      localStorage.removeItem(STORAGE_KEY);
+      clearStoredToken();
       updateAuthUI();
       openAuthModal();
     }
@@ -2108,18 +2252,33 @@
     $("btn-retry-dead").addEventListener("click", retryDeadLetters);
     $("btn-clear-dead").addEventListener("click", clearDeadLetters);
 
-    // Dirty-state tracking so 5s background polls never wipe unsaved user edits
+    // Dirty-state tracking + Enter-key submit on control inputs
     $("input-min-amount").addEventListener("input", () => {
-      state.dirtyFields.min = true;
+      setFieldDirty("min", "input-min-amount", true);
+    });
+    $("input-min-amount").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") saveGlobalMin($("input-min-amount").value, $("btn-save-min"));
     });
     $("input-whale-usd").addEventListener("input", () => {
-      state.dirtyFields.whaleUsd = true;
+      setFieldDirty("whaleUsd", "input-whale-usd", true);
+    });
+    $("input-whale-usd").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") saveWhaleThresholds();
     });
     $("input-whale-amount").addEventListener("input", () => {
-      state.dirtyFields.whaleAmt = true;
+      setFieldDirty("whaleAmt", "input-whale-amount", true);
+    });
+    $("input-whale-amount").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") saveWhaleThresholds();
     });
     $("input-report-hours").addEventListener("input", () => {
-      state.dirtyFields.report = true;
+      setFieldDirty("report", "input-report-hours", true);
+    });
+    $("input-report-hours").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") saveReportHours($("input-report-hours").value, $("btn-save-report"));
+    });
+    $("input-test-chat-id").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") sendTestAlert();
     });
 
     // Analytics period & token filters
@@ -2179,6 +2338,9 @@
         setAddressFormMode("label");
       }
     });
+    $("input-addr-label").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") $("btn-save-address").click();
+    });
     $("btn-reset-address-form").addEventListener("click", () => {
       $("input-addr-address").value = "";
       $("input-addr-label").value = "";
@@ -2210,6 +2372,9 @@
     $("btn-backfill-all").addEventListener("click", () => openBackfillModal(null, null));
     $("btn-backfill-cancel").addEventListener("click", () => closeModal("backfill-modal"));
     $("btn-backfill-submit").addEventListener("click", submitBackfill);
+    $("input-backfill-blocks").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") submitBackfill();
+    });
     document.querySelectorAll(".preset-backfill").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("input-backfill-blocks").value = btn.dataset.blocks;
@@ -2226,13 +2391,18 @@
     });
 
     // Auth modal
-    $("btn-auth").addEventListener("click", () => {
+    $("btn-auth").addEventListener("click", async () => {
       if (state.unlocked) {
         state.unlocked = false;
         state.adminToken = "";
-        localStorage.removeItem(STORAGE_KEY);
+        clearStoredToken();
         updateAuthUI();
         toast("已锁定网页控制权限", "ok");
+        const tasks = [refreshAll(true)];
+        if (state.activeView === "health") {
+          tasks.push(loadDeadLetters(), runActiveDiagnostics(true, false));
+        }
+        await Promise.all(tasks);
       } else {
         openAuthModal();
       }
@@ -2338,7 +2508,7 @@
       state.feedFilters.hideFiltered = !state.feedFilters.hideFiltered;
       applyFeedFilterChange(false);
     });
-    $("btn-clear-filters").addEventListener("click", () => {
+    const resetAllFeedFilters = () => {
       state.feedFilters = {
         q: "",
         token: "",
@@ -2349,7 +2519,8 @@
         hideFiltered: false,
       };
       applyFeedFilterChange(false);
-    });
+    };
+    $("btn-clear-filters").addEventListener("click", resetAllFeedFilters);
 
     // Global keyboard shortcuts & keyboard accessibility for transfer rows
     document.addEventListener("keydown", (e) => {
@@ -2403,6 +2574,24 @@
         if (action === "goto-health") {
           closeDrawer();
           switchView("health", true);
+        } else if (action === "clear-all-filters") {
+          resetAllFeedFilters();
+        } else if (action === "ribbon-filter-token") {
+          const target = String(addr || "").toLowerCase();
+          state.feedFilters.token = state.feedFilters.token === target ? "" : target;
+          if (state.activeView !== "feed") {
+            state.seenTransferKeys = new Set();
+            state.initializedFeed = false;
+            syncFeedFilterControls();
+            switchView("feed", true);
+          } else {
+            applyFeedFilterChange(false);
+          }
+        } else if (action === "retry-single-dead") {
+          const deadId = Number(actBtn.dataset.id);
+          if (Number.isInteger(deadId) && deadId > 0) {
+            await retrySingleDeadLetter(deadId, actBtn);
+          }
         } else if (action === "inspect-addr-feed") {
           state.feedFilters.q = addr;
           state.feedFilters.type = "";

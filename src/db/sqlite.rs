@@ -681,6 +681,38 @@ pub async fn retry_dead_letter_notifications(
     Ok(res.rows_affected())
 }
 
+pub async fn retry_single_dead_letter_notification(
+    pool: &SqlitePool,
+    id: i64,
+    default_chat_id: &str,
+    whale_chat_id: &str,
+    now: i64,
+) -> Result<bool> {
+    let res = sqlx::query(
+        r#"
+        UPDATE notification_queue
+        SET status = 'pending',
+            chat_id = CASE
+                WHEN dedupe_key LIKE 'whale:%' THEN ?4
+                ELSE ?3
+            END,
+            attempt_count = 0,
+            next_attempt_at = ?2,
+            lease_until = NULL,
+            last_error = NULL,
+            updated_at = ?2
+        WHERE id = ?1 AND status = 'dead_letter'
+        "#,
+    )
+    .bind(id)
+    .bind(now)
+    .bind(default_chat_id)
+    .bind(whale_chat_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
 pub async fn prune_old_sent_notifications(
     pool: &SqlitePool,
     older_than: i64,

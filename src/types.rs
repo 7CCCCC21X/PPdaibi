@@ -528,6 +528,11 @@ pub struct PeriodSummary {
     pub whale_count: i64,
     pub buy_usd_total: String,
     pub sell_usd_total: String,
+    pub net_flow_usd: String,
+    /// +1 net buy inflow, -1 net sell outflow, 0 neutral
+    pub net_flow_sign: i8,
+    /// Buy share of (Buy + Sell) USD volume in [0.0, 100.0], None when both are 0
+    pub buy_ratio_pct: Option<f64>,
     pub total_usd_volume: String,
     pub top_senders: Vec<TopAddressStat>,
     pub top_receivers: Vec<TopAddressStat>,

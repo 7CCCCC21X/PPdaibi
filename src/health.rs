@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{redact_url, Config};
 use crate::db::Database;
 use crate::enrich::EnrichmentService;
 use crate::monitor::{EventProcessor, MonitorState};
@@ -6,8 +6,8 @@ use crate::rpc::http::HttpRpcPool;
 use crate::rpc::RpcRuntimeState;
 use crate::telegram::TelegramClient;
 use crate::types::BSC_CHAIN_ID;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Extension, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
@@ -80,6 +80,7 @@ pub struct ActiveCheckReport {
     pub telegram_ok: bool,
     pub telegram_bot_username: Option<String>,
     pub telegram_chat_id: String,
+    pub chat_id_masked: bool,
     pub telegram_latency_ms: u64,
     pub telegram_webhook_url: Option<String>,
     pub telegram_error: Option<String>,
@@ -94,6 +95,92 @@ pub struct ActiveCheckReport {
     pub queue_sent: i64,
     pub queue_dead_letter: i64,
     pub issues: Vec<String>,
+    #[serde(skip)]
+    pub dead_letter_chat_id: Option<String>,
+}
+
+/// Mask a Telegram Chat ID for unauthenticated public responses while keeping prefix hints
+/// (`-100`, `-`, `@`) so format mistakes remain visible without disclosing the full private ID.
+pub fn redact_chat_id(chat_id: &str) -> String {
+    let t = chat_id.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = t.strip_prefix("-100") {
+        let chars: Vec<char> = rest.chars().collect();
+        if chars.len() <= 3 {
+            return "-100***".to_string();
+        }
+        let tail: String = chars[chars.len() - 3..].iter().collect();
+        return format!("-100***{tail}");
+    }
+    if let Some(rest) = t.strip_prefix('-') {
+        let chars: Vec<char> = rest.chars().collect();
+        if chars.len() <= 4 {
+            return "-***".to_string();
+        }
+        let head: String = chars[..2].iter().collect();
+        let tail: String = chars[chars.len() - 3..].iter().collect();
+        return format!("-{head}***{tail}");
+    }
+    if let Some(rest) = t.strip_prefix('@') {
+        let chars: Vec<char> = rest.chars().collect();
+        if chars.len() <= 4 {
+            return "@***".to_string();
+        }
+        let head: String = chars[..2].iter().collect();
+        let tail: String = chars[chars.len() - 2..].iter().collect();
+        return format!("@{head}***{tail}");
+    }
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() <= 4 {
+        return "***".to_string();
+    }
+    let head: String = chars[..2].iter().collect();
+    let tail: String = chars[chars.len() - 3..].iter().collect();
+    format!("{head}***{tail}")
+}
+
+/// Replace any occurrence of a raw Chat ID (and its derived positive/supergroup candidate digits)
+/// inside diagnostic text with redacted placeholders for unauthenticated callers.
+pub fn mask_chat_id_in_text(text: &str, raw_chat_id: &str) -> String {
+    let trimmed = raw_chat_id.trim();
+    if trimmed.is_empty() {
+        return text.to_string();
+    }
+    let masked = redact_chat_id(trimmed);
+    let mut out = text.replace(trimmed, &masked);
+    if let Some(digits) = trimmed.strip_prefix('-') {
+        if digits.len() >= 6 && digits.chars().all(|c| c.is_ascii_digit()) {
+            let super_cand = format!("-100{digits}");
+            out = out.replace(&super_cand, &redact_chat_id(&super_cand));
+            out = out.replace(digits, &redact_chat_id(digits));
+        }
+    }
+    out
+}
+
+impl ActiveCheckReport {
+    /// Return a privacy-hardened clone for unauthenticated callers when `WEB_ADMIN_TOKEN` is enabled.
+    pub fn masked_for_public(&self) -> Self {
+        let mut cloned = self.clone();
+        let raw_cid = cloned.telegram_chat_id.clone();
+        let dead_cid = cloned.dead_letter_chat_id.clone();
+        cloned.telegram_chat_id = redact_chat_id(&raw_cid);
+        cloned.chat_id_masked = true;
+        cloned.issues = cloned
+            .issues
+            .into_iter()
+            .map(|msg| {
+                let m = mask_chat_id_in_text(&msg, &raw_cid);
+                match dead_cid.as_deref() {
+                    Some(dc) => mask_chat_id_in_text(&m, dc),
+                    None => m,
+                }
+            })
+            .collect();
+        cloned
+    }
 }
 
 /// Analyze a Telegram `chat_id` and optional delivery error to provide concrete,
@@ -307,7 +394,10 @@ pub async fn run_active_check(
         }
     };
 
-    let telegram_webhook_url = wh_opt.map(|w| w.url).filter(|u| !u.trim().is_empty());
+    let telegram_webhook_url = wh_opt
+        .map(|w| w.url)
+        .filter(|u| !u.trim().is_empty())
+        .map(|u| redact_url(&u));
     if let Some(url) = &telegram_webhook_url {
         has_error = true;
         issues.push(format!(
@@ -348,6 +438,7 @@ pub async fn run_active_check(
     } else {
         Default::default()
     };
+    let mut dead_letter_chat_id: Option<String> = None;
     if queue.dead_letter > 0 {
         let latest_dead = if db_ok {
             db.get_dead_letter_notifications(1)
@@ -357,6 +448,9 @@ pub async fn run_active_check(
         } else {
             None
         };
+        if let Some(d) = &latest_dead {
+            dead_letter_chat_id = Some(d.chat_id.clone());
+        }
         let target_cid = latest_dead
             .as_ref()
             .map(|d| d.chat_id.as_str())
@@ -417,6 +511,7 @@ pub async fn run_active_check(
         telegram_ok,
         telegram_bot_username,
         telegram_chat_id: telegram_chat_id.to_string(),
+        chat_id_masked: false,
         telegram_latency_ms: tg_latency_ms,
         telegram_webhook_url,
         telegram_error,
@@ -431,6 +526,7 @@ pub async fn run_active_check(
         queue_sent: queue.sent,
         queue_dead_letter: queue.dead_letter,
         issues,
+        dead_letter_chat_id,
     }
 }
 
@@ -441,6 +537,7 @@ pub fn build_health_router(state: HealthState) -> Router {
         .route("/ready", get(ready_handler))
         .route("/check", get(check_handler))
         .merge(crate::web::build_web_routes())
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(axum::Extension(web_runtime))
         .layer(axum::middleware::from_fn(
             crate::web::security_headers_middleware,
@@ -502,17 +599,16 @@ async fn ready_handler(State(st): State<HealthState>) -> (StatusCode, &'static s
     }
 }
 
-async fn check_handler(State(st): State<HealthState>) -> (StatusCode, Json<ActiveCheckReport>) {
-    let report = run_active_check(
-        &st.db,
-        &st.http_pool,
-        &st.rpc_state,
-        &st.monitor_state,
-        &st.tg,
-        &st.cfg.telegram_chat_id,
-        st.started_at,
-    )
-    .await;
+async fn check_handler(
+    State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<crate::web::WebRuntime>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<ActiveCheckReport>) {
+    let is_admin = crate::web::is_authorized_reader(&headers, st.cfg.web_admin_token.as_deref());
+    let mut report = rt.get_or_run_active_check(&st, false, is_admin).await;
+    if !is_admin {
+        report = report.masked_for_public();
+    }
     let code = if report.overall_status == "unhealthy" {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
@@ -607,5 +703,26 @@ mod tests {
 
         // Valid public channel handle
         assert!(diagnose_telegram_chat_id("@bsc_alerts_channel", None, None).is_none());
+    }
+
+    #[test]
+    fn test_redact_chat_id_and_text_masking() {
+        assert_eq!(redact_chat_id("6087199675"), "60***675");
+        assert_eq!(redact_chat_id("-6087199675"), "-60***675");
+        assert_eq!(redact_chat_id("-1001234567890"), "-100***890");
+        assert_eq!(redact_chat_id("-100999"), "-100***");
+        assert_eq!(redact_chat_id("@bsc_alerts_channel"), "@bs***el");
+
+        let raw_hint = diagnose_telegram_chat_id(
+            "-6087199675",
+            Some("HTTP 400: Bad Request: chat not found"),
+            Some("ppdaibi_bot"),
+        )
+        .unwrap();
+        let masked = mask_chat_id_in_text(&raw_hint, "-6087199675");
+        assert!(!masked.contains("6087199675"));
+        assert!(masked.contains("-60***675"));
+        assert!(masked.contains("60***675"));
+        assert!(masked.contains("-100***675"));
     }
 }

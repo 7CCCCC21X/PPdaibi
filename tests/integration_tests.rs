@@ -1152,7 +1152,20 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     assert!(ov["notify_types"].is_array());
     assert!(ov["server_time"].as_i64().unwrap() > 0);
     assert!(!ov["server_time_beijing"].as_str().unwrap().is_empty());
-    assert_eq!(ov["telegram_chat_id"], "-100999");
+    assert_eq!(ov["chat_id_masked"], true);
+    assert_eq!(ov["telegram_chat_id"], "-100***");
+
+    let ov_authed: Value = client
+        .get(format!("{base}/api/overview"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov_authed["chat_id_masked"], false);
+    assert_eq!(ov_authed["telegram_chat_id"], "-100999");
 
     let sum_resp: Value = client
         .get(format!("{base}/api/summary?hours=24"))
@@ -1163,6 +1176,7 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .await
         .unwrap();
     assert_eq!(sum_resp["hours"], 24);
+    assert!(sum_resp["net_flow_usd"].is_string());
 
     let toks: Value = client
         .get(format!("{base}/api/tokens"))
@@ -1367,7 +1381,7 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .await
         .unwrap();
 
-    let dead_list: Value = client
+    let dead_list_pub: Value = client
         .get(format!("{base}/api/queue/failed"))
         .send()
         .await
@@ -1375,7 +1389,25 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .json()
         .await
         .unwrap();
+    assert_eq!(dead_list_pub.as_array().unwrap().len(), 1);
+    assert_eq!(dead_list_pub[0]["chat_id_masked"], true);
+    assert_eq!(dead_list_pub[0]["chat_id"], "-60***675");
+    assert!(!dead_list_pub[0]["diagnosis_hint"]
+        .as_str()
+        .unwrap()
+        .contains("6087199675"));
+
+    let dead_list: Value = client
+        .get(format!("{base}/api/queue/failed"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(dead_list.as_array().unwrap().len(), 1);
+    assert_eq!(dead_list[0]["chat_id_masked"], false);
     assert_eq!(dead_list[0]["chat_id"], "-6087199675");
     assert_eq!(dead_list[0]["message_preview"], "测试死信 100 PREDICT");
     assert!(dead_list[0]["diagnosis_hint"]
@@ -2574,11 +2606,97 @@ async fn test_audit_fixes_hardening_and_regressions() {
         "re-enabling token must preserve per-token min_transfer_amount in memory"
     );
 
-    // 6e. Per-IP brute-force rate limit triggers HTTP 429 after 10 wrong attempts
-    for _ in 0..10 {
+    // 6e. Strict CSP, Permissions-Policy, and Cache-Control: no-store on /api/*
+    let ov_resp = client
+        .get(format!("{base}/api/overview"))
+        .send()
+        .await
+        .unwrap();
+    let csp = ov_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("script-src 'self'"));
+    assert!(csp.contains("object-src 'none'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert_eq!(ov_resp.headers().get("cache-control").unwrap(), "no-store");
+    assert!(ov_resp.headers().get("permissions-policy").is_some());
+
+    // 6f. Single dead-letter retry endpoint + unauthenticated dead-letter Chat ID masking
+    db.enqueue_notification("transfer:0xsingle:0", "-6087199675", "<b>one</b>", 0)
+        .await
+        .unwrap();
+    let claimed_single = db
+        .claim_next_notification(Utc::now().timestamp() + 10, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    db.mark_notification_dead_letter(claimed_single.id, "HTTP 400: chat not found")
+        .await
+        .unwrap();
+
+    let dead_pub: Value = client
+        .get(format!("{base}/api/queue/failed"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dead_pub[0]["chat_id_masked"], true);
+    assert!(!dead_pub[0]["chat_id"]
+        .as_str()
+        .unwrap()
+        .contains("6087199675"));
+
+    let dead_auth: Value = client
+        .get(format!("{base}/api/queue/failed"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dead_auth[0]["chat_id_masked"], false);
+    assert_eq!(dead_auth[0]["chat_id"], "-6087199675");
+
+    let single_retry = client
+        .post(format!(
+            "{base}/api/control/queue/retry/{}",
+            claimed_single.id
+        ))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(single_retry.status(), reqwest::StatusCode::OK);
+    let reclaimed = db
+        .claim_next_notification(Utc::now().timestamp() + 20, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reclaimed.id, claimed_single.id);
+    assert_eq!(reclaimed.chat_id, "6087199675");
+
+    // 6g. /api/control/test rejects malformed custom chat_id upfront
+    let bad_test_chat = client
+        .post(format!("{base}/api/control/test"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "chat_id": "invalid chat id!!!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_test_chat.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 6h. X-Forwarded-For leftmost spoofing resistance: random fake leftmost IPs with same
+    //     proxy-appended rightmost IP STILL trigger per-IP HTTP 429 after 10 wrong attempts.
+    for i in 0..10 {
         let r = client
             .post(format!("{base}/api/auth/verify"))
-            .header("X-Forwarded-For", "203.0.113.77")
+            .header("X-Forwarded-For", format!("192.0.2.{i}, 203.0.113.77"))
             .header("X-Admin-Token", "wrong_pass")
             .send()
             .await
@@ -2587,7 +2705,7 @@ async fn test_audit_fixes_hardening_and_regressions() {
     }
     let blocked = client
         .post(format!("{base}/api/auth/verify"))
-        .header("X-Forwarded-For", "203.0.113.77")
+        .header("X-Forwarded-For", "192.0.2.99, 203.0.113.77")
         .header("X-Admin-Token", "secret_web_pass")
         .send()
         .await

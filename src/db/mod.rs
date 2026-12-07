@@ -479,6 +479,38 @@ impl Database {
         }
     }
 
+    pub async fn retry_single_dead_letter_notification(
+        &self,
+        id: i64,
+        default_chat_id: &str,
+        whale_chat_id: Option<&str>,
+    ) -> Result<bool> {
+        let now = Utc::now().timestamp();
+        let effective_whale_chat = whale_chat_id.unwrap_or(default_chat_id);
+        match &self.backend {
+            DbBackend::Postgres(p) => {
+                postgres::retry_single_dead_letter_notification(
+                    p,
+                    id,
+                    default_chat_id,
+                    effective_whale_chat,
+                    now,
+                )
+                .await
+            }
+            DbBackend::Sqlite(p) => {
+                sqlite::retry_single_dead_letter_notification(
+                    p,
+                    id,
+                    default_chat_id,
+                    effective_whale_chat,
+                    now,
+                )
+                .await
+            }
+        }
+    }
+
     pub async fn prune_old_sent_notifications(&self, older_than_secs: i64) -> Result<u64> {
         const SENT_PRUNE_BATCH: i64 = 1_000;
         match &self.backend {
@@ -773,6 +805,28 @@ impl Database {
 
         summary.buy_usd_total = format_usd(buy_usd);
         summary.sell_usd_total = format_usd(sell_usd);
+        let net_flow = buy_usd.saturating_sub(sell_usd);
+        if net_flow > Decimal::ZERO {
+            summary.net_flow_sign = 1;
+            summary.net_flow_usd = format!("+{}", format_usd(net_flow));
+        } else if net_flow < Decimal::ZERO {
+            summary.net_flow_sign = -1;
+            summary.net_flow_usd = format!("-{}", format_usd(net_flow.abs()));
+        } else {
+            summary.net_flow_sign = 0;
+            summary.net_flow_usd = "$0.00".to_string();
+        }
+        let buy_sell_sum = buy_usd.saturating_add(sell_usd);
+        summary.buy_ratio_pct = if buy_sell_sum > Decimal::ZERO {
+            let pct = buy_usd
+                .saturating_mul(Decimal::from(100u64))
+                .checked_div(buy_sell_sum)
+                .map(|d| d.round_dp(1));
+            pct.and_then(|d| d.to_string().parse::<f64>().ok())
+                .map(|v| v.clamp(0.0, 100.0))
+        } else {
+            None
+        };
         summary.total_usd_volume = format_usd(total_usd);
 
         let build_top =

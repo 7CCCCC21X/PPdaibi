@@ -129,7 +129,10 @@ impl WsSubscriber {
         let (ws_stream, _) = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(url))
             .await
             .context("WebSocket handshake timed out")?
-            .context("WebSocket connection failed")?;
+            .map_err(|e| {
+                let sanitized = e.to_string().replace(url, redacted);
+                anyhow!("WebSocket connection failed: {sanitized}")
+            })?;
 
         let (mut write, mut read) = ws_stream.split();
         let mut next_req_id = 1u64;

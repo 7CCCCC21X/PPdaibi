@@ -7,8 +7,7 @@
   <meta name="description" content="BNB Smart Chain (BSC) ERC-20 代币转账实时监控与 Telegram 机器人控制台：实时交易流、多代币管理、阈值控制、地址簿、资金汇总、节点健康与全链路状态检测。" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
-  <noscript><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" /></noscript>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
@@ -16,7 +15,14 @@
     <!-- Left Navigation Rail -->
     <aside class="rail" aria-label="主导航">
       <div class="rail-brand">
-        <div class="brand-mark" aria-hidden="true">BSC</div>
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 17.5 7.5 12 13 6.5 7.5 12 2" fill="rgba(240,185,11,0.16)"/>
+            <polyline points="2 12 6.5 7.5"/>
+            <polyline points="22 12 17.5 7.5"/>
+            <polygon points="12 11 17.5 16.5 12 22 6.5 16.5 12 11"/>
+          </svg>
+        </div>
         <div>
           <div class="brand-name">BSC 监控台</div>
           <div class="brand-sub mono">Chain ID 56 · Live</div>
@@ -112,7 +118,10 @@
       <section class="kpi-grid" aria-label="核心指标">
         <article class="kpi-card">
           <div class="kpi-head">
-            <span>BSC 最新区块</span>
+            <span class="kpi-title-wrap">
+              <svg class="kpi-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+              <span>BSC 最新区块</span>
+            </span>
             <span id="kpi-lag" class="kpi-tag mono">落后 - 块</span>
           </div>
           <div id="kpi-latest-block" class="kpi-value mono">-</div>
@@ -124,7 +133,10 @@
 
         <article class="kpi-card">
           <div class="kpi-head">
-            <span>今日捕获转账</span>
+            <span class="kpi-title-wrap">
+              <svg class="kpi-icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+              <span>今日捕获转账</span>
+            </span>
             <span id="kpi-whales" class="kpi-tag mono">大额 -</span>
           </div>
           <div id="kpi-today-events" class="kpi-value mono">-</div>
@@ -136,10 +148,16 @@
 
         <article class="kpi-card">
           <div class="kpi-head">
-            <span>通知开关与阈值</span>
+            <span class="kpi-title-wrap">
+              <svg class="kpi-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+              <span>通知开关与阈值</span>
+            </span>
             <span id="kpi-token-count" class="kpi-tag mono">- 个代币</span>
           </div>
-          <div id="kpi-notify-state" class="kpi-value">-</div>
+          <div class="kpi-status-row">
+            <span id="kpi-notify-dot" class="status-dot"></span>
+            <span id="kpi-notify-state" class="kpi-value kpi-value-status">-</span>
+          </div>
           <div class="kpi-foot">
             <span>全局最低：<span id="kpi-min-amount" class="mono">-</span></span>
             <span id="control-lock-badge" class="badge badge-unknown">只读</span>
@@ -148,7 +166,10 @@
 
         <article class="kpi-card">
           <div class="kpi-head">
-            <span>Telegram 投递队列</span>
+            <span class="kpi-title-wrap">
+              <svg class="kpi-icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+              <span>Telegram 投递队列</span>
+            </span>
             <span id="kpi-reorgs" class="kpi-tag mono">重组 -</span>
           </div>
           <div id="kpi-queue-sent" class="kpi-value mono">-</div>
@@ -192,7 +213,11 @@
           </div>
 
           <div class="filter-bar">
-            <input id="filter-search" class="input mono" type="search" placeholder="按 / 聚焦服务端搜索：交易哈希、地址、标签备注或代币..." />
+            <div class="search-input-wrap">
+              <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input id="filter-search" class="input mono search-input" type="search" placeholder="搜索交易哈希、地址、标签或代币..." aria-label="搜索交易哈希、地址、标签或代币" />
+              <kbd class="kbd-hint" aria-hidden="true">/</kbd>
+            </div>
             <select id="filter-token" class="select" aria-label="按代币筛选">
               <option value="">全部监控代币</option>
             </select>
@@ -234,9 +259,9 @@
                 </tr>
               </thead>
               <tbody id="transfers-tbody">
-                <tr>
-                  <td colspan="6" class="empty-state">正在加载实时链上转账记录...</td>
-                </tr>
+                <tr class="skeleton-row"><td colspan="6"><div class="skeleton-bar"></div></td></tr>
+                <tr class="skeleton-row"><td colspan="6"><div class="skeleton-bar short"></div></td></tr>
+                <tr class="skeleton-row"><td colspan="6"><div class="skeleton-bar"></div></td></tr>
               </tbody>
             </table>
           </div>
@@ -286,7 +311,22 @@
               </div>
             </div>
 
-            <div class="two-col" style="margin-top:18px;grid-template-columns:repeat(2,minmax(0,1fr));">
+            <div class="flow-pressure-card" aria-label="买卖力量对比">
+              <div class="flow-pressure-head">
+                <span class="flow-pressure-title">买卖力量对比（按估算 USD 成交额）</span>
+                <span id="sum-net-flow-pill" class="badge badge-unknown mono">净流向 $0.00</span>
+              </div>
+              <div class="flow-pressure-track">
+                <div id="flow-buy-bar" class="flow-bar-buy" style="width:50%"></div>
+                <div id="flow-sell-bar" class="flow-bar-sell" style="width:50%"></div>
+              </div>
+              <div class="flow-pressure-foot mono">
+                <span id="sum-buy-pct-label" class="flow-label-buy">买入占比 -</span>
+                <span id="sum-sell-pct-label" class="flow-label-sell">卖出占比 -</span>
+              </div>
+            </div>
+
+            <div class="two-col" style="margin-top:16px;grid-template-columns:repeat(2,minmax(0,1fr));">
               <div class="sub-box">
                 <div class="sub-box-head">
                   <span>Top 5 活跃转出地址 (Senders)</span>
@@ -581,6 +621,10 @@
       <h3 id="auth-modal-title" class="modal-title">解锁网页控制权限</h3>
       <p class="modal-desc">输入你在 Railway Variables 中配置的 <code class="mono">WEB_ADMIN_TOKEN</code>，即可在网页上暂停/恢复提醒、调整阈值、管理地址簿、回溯区块与重发失败队列。</p>
       <input id="input-admin-token" class="input mono" type="password" placeholder="输入 WEB_ADMIN_TOKEN" autocomplete="current-password" />
+      <label class="remember-row">
+        <input id="chk-remember-token" type="checkbox" checked />
+        <span>在此设备记住解锁状态（取消勾选则关闭标签页后自动锁定）</span>
+      </label>
       <div class="modal-footer">
         <button id="btn-modal-cancel" class="btn btn-ghost" type="button">取消</button>
         <button id="btn-modal-submit" class="btn btn-primary" type="button">验证并解锁</button>

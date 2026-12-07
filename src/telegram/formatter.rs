@@ -664,12 +664,21 @@ pub fn format_period_summary(s: &PeriodSummary, is_scheduled: bool) -> String {
             .join("\n")
     };
 
+    let net_flow_icon = if s.net_flow_sign > 0 {
+        "📈"
+    } else if s.net_flow_sign < 0 {
+        "📉"
+    } else {
+        "⚖️"
+    };
+
     format!(
         "{title}\n\n\
          <b>交易概况</b>\n\
          捕获总笔数：<b>{}</b>（大额：{} 笔）\n\
          🟢 买入：<b>{}</b> 笔 · 估算 <b>{}</b>\n\
          🔴 卖出：<b>{}</b> 笔 · 估算 <b>{}</b>\n\
+         {net_flow_icon} 买卖净流向：<b>{}</b>\n\
          💵 估算总成交额：<b>{}</b>\n\
          其他类型：转账 {} · 铸造 {} · 销毁 {} · 未知 {}\n\n\
          <b>📤 Top 5 活跃转出地址</b>\n{}\n\n\
@@ -681,6 +690,7 @@ pub fn format_period_summary(s: &PeriodSummary, is_scheduled: bool) -> String {
         escape_html(&s.buy_usd_total),
         insert_commas(&s.sell_count.to_string()),
         escape_html(&s.sell_usd_total),
+        escape_html(&s.net_flow_usd),
         escape_html(&s.total_usd_volume),
         s.transfer_count,
         s.mint_count,

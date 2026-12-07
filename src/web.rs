@@ -1,4 +1,7 @@
-use crate::health::{diagnose_telegram_chat_id, run_active_check, ActiveCheckReport, HealthState};
+use crate::health::{
+    diagnose_telegram_chat_id, mask_chat_id_in_text, redact_chat_id, run_active_check,
+    ActiveCheckReport, HealthState,
+};
 use crate::math::{format_usd, normalize_decimal_string};
 use crate::monitor::{BACKFILL_IN_PROGRESS_ERR, MAX_MANUAL_BACKFILL_BLOCKS};
 use crate::telegram::formatter::{
@@ -11,7 +14,7 @@ use crate::types::{
     StatsSummary, TransferQueryFilter, TransferType, ALL_TRANSFER_TYPES, BSC_CHAIN_ID,
 };
 use axum::extract::{Extension, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -34,14 +37,24 @@ const APP_JS: &str = include_str!("../web/app.js");
 
 const AUTH_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_MAX_FAILURES_PER_WINDOW: usize = 10;
+const AUTH_GLOBAL_MAX_FAILURES_PER_WINDOW: usize = 30;
 const AUTH_MAX_TRACKED_CLIENTS: usize = 2_048;
+const PUBLIC_FRESH_CHECK_COOLDOWN: Duration = Duration::from_secs(5);
+const TEST_ALERT_WINDOW: Duration = Duration::from_secs(30);
+const TEST_ALERT_MAX_PER_WINDOW: usize = 6;
 
-/// Per-router caches and brute-force protection for the Web Console.
+const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+/// Per-router caches, singleflight guards, and brute-force protection for the Web Console.
 pub struct WebRuntime {
     auth_failures: Mutex<HashMap<String, Vec<Instant>>>,
+    global_auth_failures: Mutex<Vec<Instant>>,
     overview_stats_cache: Cache<i64, StatsSummary>,
     summary_cache: Cache<(u32, Option<String>), PeriodSummary>,
     check_cache: Cache<(), ActiveCheckReport>,
+    check_lock: tokio::sync::Mutex<()>,
+    last_public_fresh_check: Mutex<Option<Instant>>,
+    test_alert_timestamps: Mutex<Vec<Instant>>,
 }
 
 impl Default for WebRuntime {
@@ -54,6 +67,7 @@ impl WebRuntime {
     pub fn new() -> Self {
         Self {
             auth_failures: Mutex::new(HashMap::new()),
+            global_auth_failures: Mutex::new(Vec::new()),
             overview_stats_cache: Cache::builder()
                 .max_capacity(4)
                 .time_to_live(Duration::from_secs(3))
@@ -66,6 +80,9 @@ impl WebRuntime {
                 .max_capacity(1)
                 .time_to_live(Duration::from_secs(8))
                 .build(),
+            check_lock: tokio::sync::Mutex::new(()),
+            last_public_fresh_check: Mutex::new(None),
+            test_alert_timestamps: Mutex::new(Vec::new()),
         }
     }
 
@@ -75,8 +92,65 @@ impl WebRuntime {
         self.check_cache.invalidate_all();
     }
 
+    /// Coalesced active health check with 8s TTL cache and anti-DoS cooldown for unauthenticated `?fresh=1`.
+    pub async fn get_or_run_active_check(
+        &self,
+        st: &HealthState,
+        requested_fresh: bool,
+        is_admin: bool,
+    ) -> ActiveCheckReport {
+        let allow_fresh = if !requested_fresh {
+            false
+        } else if is_admin {
+            true
+        } else {
+            let now = Instant::now();
+            let mut guard = self.last_public_fresh_check.lock().unwrap();
+            match *guard {
+                Some(prev) if now.duration_since(prev) < PUBLIC_FRESH_CHECK_COOLDOWN => false,
+                _ => {
+                    *guard = Some(now);
+                    true
+                }
+            }
+        };
+
+        if !allow_fresh {
+            if let Some(cached) = self.check_cache.get(&()).await {
+                return cached;
+            }
+        }
+
+        // Singleflight mutex prevents thundering-herd RPC/Telegram probe amplification.
+        let _guard = self.check_lock.lock().await;
+        if !allow_fresh {
+            if let Some(cached) = self.check_cache.get(&()).await {
+                return cached;
+            }
+        }
+        let fresh = run_active_check(
+            &st.db,
+            &st.http_pool,
+            &st.rpc_state,
+            &st.monitor_state,
+            &st.tg,
+            &st.cfg.telegram_chat_id,
+            st.started_at,
+        )
+        .await;
+        self.check_cache.insert((), fresh.clone()).await;
+        fresh
+    }
+
     fn is_auth_rate_limited(&self, client_key: &str) -> bool {
         let now = Instant::now();
+        {
+            let mut global = self.global_auth_failures.lock().unwrap();
+            global.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
+            if global.len() >= AUTH_GLOBAL_MAX_FAILURES_PER_WINDOW {
+                return true;
+            }
+        }
         let mut map = self.auth_failures.lock().unwrap();
         if let Some(times) = map.get_mut(client_key) {
             times.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
@@ -91,14 +165,28 @@ impl WebRuntime {
 
     fn record_auth_failure(&self, client_key: &str) -> usize {
         let now = Instant::now();
+        {
+            let mut global = self.global_auth_failures.lock().unwrap();
+            global.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
+            global.push(now);
+        }
         let mut map = self.auth_failures.lock().unwrap();
         if map.len() >= AUTH_MAX_TRACKED_CLIENTS && !map.contains_key(client_key) {
             map.retain(|_, times| {
                 times.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
                 !times.is_empty()
             });
-            if map.len() >= AUTH_MAX_TRACKED_CLIENTS {
-                map.clear();
+            // Evict oldest-activity entries instead of clearing active attacker lockouts.
+            while map.len() >= AUTH_MAX_TRACKED_CLIENTS {
+                let oldest_key = map
+                    .iter()
+                    .min_by_key(|(_, times)| times.last().copied().unwrap_or(now))
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key {
+                    map.remove(&k);
+                } else {
+                    break;
+                }
             }
         }
         let entry = map.entry(client_key.to_string()).or_default();
@@ -110,10 +198,29 @@ impl WebRuntime {
     fn clear_auth_failures(&self, client_key: &str) {
         self.auth_failures.lock().unwrap().remove(client_key);
     }
+
+    fn check_test_alert_cooldown(&self) -> Option<u64> {
+        let now = Instant::now();
+        let mut times = self.test_alert_timestamps.lock().unwrap();
+        times.retain(|t| now.duration_since(*t) < TEST_ALERT_WINDOW);
+        if times.len() >= TEST_ALERT_MAX_PER_WINDOW {
+            let oldest = times.first().copied().unwrap_or(now);
+            let wait = TEST_ALERT_WINDOW
+                .saturating_sub(now.duration_since(oldest))
+                .as_secs()
+                .max(1);
+            return Some(wait);
+        }
+        times.push(now);
+        None
+    }
 }
 
-/// Attach baseline security response headers (clickjacking, MIME sniffing, referrer leakage).
+/// Attach hardened security response headers (CSP, clickjacking, MIME sniffing,
+/// referrer leakage, browser permission restrictions, and no-store caching for APIs).
 pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let is_sensitive_path = path.starts_with("/api/") || path == "/check";
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -127,8 +234,19 @@ pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
     );
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("frame-ancestors 'none'"),
+        HeaderValue::from_static(STRICT_CSP),
     );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=()"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-permitted-cross-domain-policies"),
+        HeaderValue::from_static("none"),
+    );
+    if is_sensitive_path {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     resp
 }
 
@@ -164,6 +282,10 @@ pub fn build_web_routes() -> Router<HealthState> {
         )
         .route("/api/control/test", post(api_control_send_test))
         .route("/api/control/queue/retry", post(api_control_retry_dead))
+        .route(
+            "/api/control/queue/retry/{id}",
+            post(api_control_retry_single_dead),
+        )
         .route("/api/control/queue/dead", delete(api_control_clear_dead))
 }
 
@@ -206,21 +328,26 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+/// Extract client IP bucket for brute-force throttling.
+/// Prefers edge-injected single-IP headers or the **rightmost** `X-Forwarded-For` entry
+/// (appended by Railway/Nginx/Envoy) so clients cannot spoof the leftmost XFF IP to bypass limits.
 fn extract_client_key(headers: &HeaderMap) -> String {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff
-            .split(',')
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return first.chars().take(64).collect();
+    for name in [
+        "cf-connecting-ip",
+        "fly-client-ip",
+        "x-envoy-external-address",
+        "x-real-ip",
+    ] {
+        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(64).collect();
+            }
         }
     }
-    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        let t = real_ip.trim();
-        if !t.is_empty() {
-            return t.chars().take(64).collect();
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(rightmost) = xff.rsplit(',').map(str::trim).find(|s| !s.is_empty()) {
+            return rightmost.chars().take(64).collect();
         }
     }
     "direct".to_string()
@@ -248,6 +375,19 @@ fn extract_admin_token(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
+}
+
+/// Passive read-authorization check used to decide whether to reveal unmasked Telegram Chat IDs.
+/// Returns `true` when `WEB_ADMIN_TOKEN` is not configured (local/read-only diagnostics) OR when
+/// the request presents a valid admin token.
+pub fn is_authorized_reader(headers: &HeaderMap, configured_token: Option<&str>) -> bool {
+    let Some(expected) = configured_token else {
+        return true;
+    };
+    let Some(provided) = extract_admin_token(headers) else {
+        return false;
+    };
+    constant_time_eq(provided.as_bytes(), expected.as_bytes())
 }
 
 fn verify_admin(
@@ -307,7 +447,9 @@ struct HttpNodeView {
 async fn api_overview(
     State(st): State<HealthState>,
     Extension(rt): Extension<Arc<WebRuntime>>,
+    headers: HeaderMap,
 ) -> Json<Value> {
+    let is_admin = is_authorized_reader(&headers, st.cfg.web_admin_token.as_deref());
     let today_start = beijing_today_start_utc();
     let (db_ok, stats) = if let Some(cached) = rt.overview_stats_cache.get(&today_start).await {
         (true, cached)
@@ -349,12 +491,18 @@ async fn api_overview(
     let ignored_count = rules.iter().filter(|r| r.is_ignored).count();
 
     let server_now = Utc::now().timestamp();
+    let display_chat_id = if is_admin {
+        st.cfg.telegram_chat_id.clone()
+    } else {
+        redact_chat_id(&st.cfg.telegram_chat_id)
+    };
 
     Json(json!({
         "chain_id": BSC_CHAIN_ID,
         "server_time": server_now,
         "server_time_beijing": format_beijing_time(server_now),
-        "telegram_chat_id": st.cfg.telegram_chat_id,
+        "telegram_chat_id": display_chat_id,
+        "chat_id_masked": !is_admin,
         "uptime_secs": st.started_at.elapsed().as_secs(),
         "paused": st.monitor_state.is_paused(),
         "min_transfer_amount": st.monitor_state.min_transfer_amount(),
@@ -599,15 +747,34 @@ async fn api_transfers(
         )
     })?;
 
-    let dedupe_keys: Vec<String> = rows
-        .iter()
-        .map(|r| format!("transfer:{}:{}", r.tx_hash, r.log_index))
-        .collect();
+    let mut dedupe_keys: Vec<String> = Vec::with_capacity(rows.len() * 2);
+    for r in &rows {
+        dedupe_keys.push(format!("transfer:{}:{}", r.tx_hash, r.log_index));
+        let is_watched_row = rule_by_lower
+            .get(&r.from_address.to_ascii_lowercase())
+            .is_some_and(|x| x.is_watched)
+            || rule_by_lower
+                .get(&r.to_address.to_ascii_lowercase())
+                .is_some_and(|x| x.is_watched);
+        if r.is_whale || is_watched_row {
+            dedupe_keys.push(format!("whale:{}:{}", r.tx_hash, r.log_index));
+        }
+    }
     let delivery_map = st
         .db
         .get_notification_statuses_for_keys(&dedupe_keys)
         .await
         .unwrap_or_default();
+
+    let status_rank = |s: &str| -> u8 {
+        match s {
+            "dead_letter" => 4,
+            "sending" => 3,
+            "pending" => 2,
+            "sent" => 1,
+            _ => 0,
+        }
+    };
 
     let views = rows
         .into_iter()
@@ -627,8 +794,22 @@ async fn api_transfers(
             let is_watched =
                 from_rule.is_some_and(|x| x.is_watched) || to_rule.is_some_and(|x| x.is_watched);
 
-            let key = format!("transfer:{}:{}", r.tx_hash, r.log_index);
-            let (delivery_status, delivery_error) = match delivery_map.get(&key) {
+            let main_key = format!("transfer:{}:{}", r.tx_hash, r.log_index);
+            let whale_key = format!("whale:{}:{}", r.tx_hash, r.log_index);
+            let merged_delivery = match (delivery_map.get(&main_key), delivery_map.get(&whale_key))
+            {
+                (Some(a), Some(b)) => {
+                    if status_rank(&b.0) > status_rank(&a.0) {
+                        Some(b)
+                    } else {
+                        Some(a)
+                    }
+                }
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let (delivery_status, delivery_error) = match merged_delivery {
                 Some((status, err)) => (status.clone(), err.clone()),
                 None if r.filtered_out => ("filtered".to_string(), None),
                 None if r.notified => ("sent".to_string(), None),
@@ -677,39 +858,14 @@ struct CheckQuery {
 async fn api_check(
     State(st): State<HealthState>,
     Extension(rt): Extension<Arc<WebRuntime>>,
+    headers: HeaderMap,
     Query(q): Query<CheckQuery>,
 ) -> impl IntoResponse {
-    let report = if !q.fresh {
-        if let Some(cached) = rt.check_cache.get(&()).await {
-            cached
-        } else {
-            let fresh = run_active_check(
-                &st.db,
-                &st.http_pool,
-                &st.rpc_state,
-                &st.monitor_state,
-                &st.tg,
-                &st.cfg.telegram_chat_id,
-                st.started_at,
-            )
-            .await;
-            rt.check_cache.insert((), fresh.clone()).await;
-            fresh
-        }
-    } else {
-        let fresh = run_active_check(
-            &st.db,
-            &st.http_pool,
-            &st.rpc_state,
-            &st.monitor_state,
-            &st.tg,
-            &st.cfg.telegram_chat_id,
-            st.started_at,
-        )
-        .await;
-        rt.check_cache.insert((), fresh.clone()).await;
-        fresh
-    };
+    let is_admin = is_authorized_reader(&headers, st.cfg.web_admin_token.as_deref());
+    let mut report = rt.get_or_run_active_check(&st, q.fresh, is_admin).await;
+    if !is_admin {
+        report = report.masked_for_public();
+    }
     let code = if report.overall_status == "unhealthy" {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
@@ -946,6 +1102,21 @@ struct SendTestBody {
     chat_id: Option<String>,
 }
 
+fn is_valid_telegram_chat_id_format(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 64 {
+        return false;
+    }
+    if let Some(handle) = t.strip_prefix('@') {
+        return handle.len() >= 3
+            && handle
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    }
+    let digits = t.strip_prefix('-').unwrap_or(t);
+    !digits.is_empty() && digits.len() <= 20 && digits.chars().all(|c| c.is_ascii_digit())
+}
+
 async fn api_control_send_test(
     State(st): State<HealthState>,
     Extension(rt): Extension<Arc<WebRuntime>>,
@@ -953,11 +1124,29 @@ async fn api_control_send_test(
     body: Option<Json<SendTestBody>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
-    let target_chat_id = body
+    let custom_chat = body
         .and_then(|Json(b)| b.chat_id)
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| st.cfg.telegram_chat_id.clone());
+        .filter(|s| !s.is_empty());
+    if let Some(ref cid) = custom_chat {
+        if !is_valid_telegram_chat_id_format(cid) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "Chat ID 格式无效：私聊请填纯数字（无负号），群组/频道请填 -100 开头的数字或公开频道 @频道名"
+                })),
+            ));
+        }
+    }
+    if let Some(wait_secs) = rt.check_test_alert_cooldown() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": format!("测试消息发送过于频繁，请 {wait_secs} 秒后再试")
+            })),
+        ));
+    }
+    let target_chat_id = custom_chat.unwrap_or_else(|| st.cfg.telegram_chat_id.clone());
 
     let started = std::time::Instant::now();
     let latest_block = st
@@ -1052,6 +1241,7 @@ struct DeadLetterView {
     id: i64,
     dedupe_key: String,
     chat_id: String,
+    chat_id_masked: bool,
     message_preview: String,
     attempt_count: i32,
     ambiguous_count: i32,
@@ -1062,7 +1252,9 @@ struct DeadLetterView {
 
 async fn api_queue_failed(
     State(st): State<HealthState>,
+    headers: HeaderMap,
 ) -> Result<Json<Vec<DeadLetterView>>, (StatusCode, Json<Value>)> {
+    let is_admin = is_authorized_reader(&headers, st.cfg.web_admin_token.as_deref());
     let rows = st.db.get_dead_letter_notifications(20).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1073,12 +1265,18 @@ async fn api_queue_failed(
     let views = rows
         .into_iter()
         .map(|r| {
-            let diagnosis_hint =
-                diagnose_telegram_chat_id(&r.chat_id, r.last_error.as_deref(), None);
+            let raw_hint = diagnose_telegram_chat_id(&r.chat_id, r.last_error.as_deref(), None);
+            let (display_chat_id, diagnosis_hint) = if is_admin {
+                (r.chat_id, raw_hint)
+            } else {
+                let masked_hint = raw_hint.map(|h| mask_chat_id_in_text(&h, &r.chat_id));
+                (redact_chat_id(&r.chat_id), masked_hint)
+            };
             DeadLetterView {
                 id: r.id,
                 dedupe_key: r.dedupe_key,
-                chat_id: r.chat_id,
+                chat_id: display_chat_id,
+                chat_id_masked: !is_admin,
                 message_preview: strip_html_preview(&r.message_html, 90),
                 attempt_count: r.attempt_count,
                 ambiguous_count: r.ambiguous_count,
@@ -1117,6 +1315,43 @@ async fn api_control_retry_dead(
         "Re-queued dead-letter notifications via Web Console with current target Chat ID"
     );
     Ok(Json(json!({ "ok": true, "retried": count })))
+}
+
+async fn api_control_retry_single_dead(
+    State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
+    let retried = st
+        .db
+        .retry_single_dead_letter_notification(
+            id,
+            &st.cfg.telegram_chat_id,
+            st.cfg.whale_chat_id.as_deref(),
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("单条重发死信失败: {e}") })),
+            )
+        })?;
+    if !retried {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "该死信记录不存在或已重新入队" })),
+        ));
+    }
+    st.wake_dispatcher.notify_one();
+    rt.invalidate_all();
+    info!(
+        id,
+        target_chat_id = %st.cfg.telegram_chat_id,
+        "Re-queued single dead-letter notification via Web Console"
+    );
+    Ok(Json(json!({ "ok": true, "id": id })))
 }
 
 async fn api_control_clear_dead(
