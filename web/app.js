@@ -1794,9 +1794,16 @@
     try {
       const headers = state.adminToken ? { "X-Admin-Token": state.adminToken } : {};
       const resp = await fetch(fresh ? "/api/check?fresh=1" : "/api/check", { headers });
-      const data = await resp.json();
+      const rawText = await resp.text();
+      let data = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
       if (!data || typeof data.overall_status !== "string") {
-        throw new Error(`检测接口返回异常响应 (HTTP ${resp.status})`);
+        const snippet = rawText ? `：${rawText.slice(0, 120)}` : "";
+        throw new Error(`检测接口返回异常响应 (HTTP ${resp.status})${snippet}`);
       }
       renderCheckReport(data);
       if (!silentToast) {

@@ -2624,6 +2624,40 @@ async fn test_audit_fixes_hardening_and_regressions() {
     assert_eq!(ov_resp.headers().get("cache-control").unwrap(), "no-store");
     assert!(ov_resp.headers().get("permissions-policy").is_some());
 
+    // 6e-2. /api/check?fresh=1 and /api/transfers?whale_only=1 must parse "1" leniently (not 400)
+    let check_fresh_pub = client
+        .get(format!("{base}/api/check?fresh=1"))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        check_fresh_pub.status() == reqwest::StatusCode::OK
+            || check_fresh_pub.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let check_pub_json: Value = check_fresh_pub.json().await.unwrap();
+    assert_eq!(check_pub_json["chat_id_masked"], true);
+    assert!(!check_pub_json["telegram_chat_id"]
+        .as_str()
+        .unwrap()
+        .contains("6087199675"));
+
+    let check_fresh_auth = client
+        .get(format!("{base}/api/check?fresh=1"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    let check_auth_json: Value = check_fresh_auth.json().await.unwrap();
+    assert_eq!(check_auth_json["chat_id_masked"], false);
+    assert_eq!(check_auth_json["telegram_chat_id"], "6087199675");
+
+    let tr_lenient = client
+        .get(format!("{base}/api/transfers?whale_only=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tr_lenient.status(), reqwest::StatusCode::OK);
+
     // 6f. Single dead-letter retry endpoint + unauthenticated dead-letter Chat ID masking
     db.enqueue_notification("transfer:0xsingle:0", "-6087199675", "<b>one</b>", 0)
         .await

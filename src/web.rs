@@ -631,6 +631,20 @@ async fn api_tokens(
     Ok(Json(out))
 }
 
+fn deserialize_lenient_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(matches!(
+        raw.as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    ))
+}
+
 #[derive(Deserialize)]
 struct TransfersQuery {
     limit: Option<i64>,
@@ -638,11 +652,11 @@ struct TransfersQuery {
     #[serde(alias = "type")]
     transfer_type: Option<String>,
     q: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_bool")]
     whale_only: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_bool")]
     watched_only: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_bool")]
     hide_filtered: bool,
 }
 
@@ -851,7 +865,7 @@ async fn api_transfers(
 
 #[derive(Deserialize, Default)]
 struct CheckQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_bool")]
     fresh: bool,
 }
 
