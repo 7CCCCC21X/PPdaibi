@@ -192,7 +192,7 @@
 
 若不希望启用 PostgreSQL：
 1. 在 Railway 服务中挂载一个 **Volume**，挂载路径设为 `/data`。
-2. 设置 `DATABASE_URL=sqlite:///data/bsc_monitor.db?mode=rwc`（由于容器默认以非 root 用户 `monitor` 运行，若 Railway Volume 挂载为 root 权限，可在 Railway Variables 中添加 `RAILWAY_RUN_UID=0` 或使用方式一 PostgreSQL）。
+2. 设置 `DATABASE_URL=sqlite:///data/bsc_monitor.db?mode=rwc`（注意是 **3 条斜杠** `sqlite:///`；容器启动入口 [`docker-entrypoint.sh`](docker-entrypoint.sh) 会自动修复挂载卷 `/data` 权限并降权至非 root `monitor` 用户运行，无需额外设置 `RAILWAY_RUN_UID`）。
 3. 重新部署后 `/data/bsc_monitor.db` 持久保留，进程重启自动续传并补查停机期间的区块。
 
 ---

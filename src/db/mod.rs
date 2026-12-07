@@ -60,7 +60,7 @@ impl Database {
                 backend: DbBackend::Postgres(pool),
             })
         } else if database_url.starts_with("sqlite:") {
-            ensure_sqlite_parent_dir(database_url)?;
+            let resolved_path = ensure_sqlite_parent_dir(database_url)?;
             let opts = SqliteConnectOptions::from_str(database_url)
                 .context("invalid SQLite DATABASE_URL")?
                 .create_if_missing(true)
@@ -78,7 +78,12 @@ impl Database {
                 .acquire_timeout(Duration::from_secs(10))
                 .connect_with(opts)
                 .await
-                .context("failed to connect to SQLite database")?;
+                .with_context(|| {
+                    let target = resolved_path.as_deref().unwrap_or(":memory:");
+                    format!(
+                        "failed to connect to SQLite database at '{target}' (verify parent directory is writable, path is a file not a directory, and absolute paths use three slashes like sqlite:///data/bsc_monitor.db?mode=rwc)"
+                    )
+                })?;
             sqlite::run_migrations(&pool).await?;
             Ok(Self {
                 backend: DbBackend::Sqlite(pool),
@@ -723,9 +728,9 @@ impl Database {
     }
 }
 
-fn ensure_sqlite_parent_dir(url: &str) -> Result<()> {
+fn ensure_sqlite_parent_dir(url: &str) -> Result<Option<String>> {
     if url.contains(":memory:") {
-        return Ok(());
+        return Ok(None);
     }
     let without_scheme = url
         .strip_prefix("sqlite://")
@@ -733,9 +738,15 @@ fn ensure_sqlite_parent_dir(url: &str) -> Result<()> {
         .unwrap_or(url);
     let path_str = without_scheme.split('?').next().unwrap_or("");
     if path_str.is_empty() || path_str == ":memory:" {
-        return Ok(());
+        return Ok(None);
     }
-    if let Some(parent) = Path::new(path_str).parent() {
+    let path = Path::new(path_str);
+    if path_str.ends_with('/') || path.is_dir() {
+        bail!(
+            "SQLite DATABASE_URL points to directory '{path_str}' instead of a file (example: sqlite:///data/bsc_monitor.db?mode=rwc)"
+        );
+    }
+    if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!(
@@ -745,7 +756,7 @@ fn ensure_sqlite_parent_dir(url: &str) -> Result<()> {
             })?;
         }
     }
-    Ok(())
+    Ok(Some(path_str.to_string()))
 }
 
 #[cfg(test)]
@@ -777,6 +788,20 @@ mod tests {
             filtered_out: false,
             created_at: 1_730_000_001,
         }
+    }
+
+    #[test]
+    fn test_ensure_sqlite_parent_dir_validation() {
+        assert_eq!(ensure_sqlite_parent_dir("sqlite::memory:").unwrap(), None);
+        assert!(ensure_sqlite_parent_dir("sqlite:///tmp").is_err());
+        assert!(ensure_sqlite_parent_dir("sqlite:///tmp/").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested").join("monitor.db");
+        let url = format!("sqlite://{}?mode=rwc", nested.display());
+        let resolved = ensure_sqlite_parent_dir(&url).unwrap();
+        assert_eq!(resolved.as_deref(), Some(nested.to_str().unwrap()));
+        assert!(nested.parent().unwrap().exists());
     }
 
     #[tokio::test]

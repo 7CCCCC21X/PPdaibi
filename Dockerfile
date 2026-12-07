@@ -32,9 +32,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN useradd --system --uid 10001 --create-home monitor \
-    && mkdir -p /data \
-    && chown -R monitor:monitor /data
+RUN groupadd --system --gid 10001 monitor \
+    && useradd --system --uid 10001 --gid 10001 --create-home monitor \
+    && mkdir -p /data /app \
+    && chown -R monitor:monitor /data /app
 
 ENV TZ=Asia/Shanghai
 ENV PORT=8080
@@ -43,12 +44,12 @@ ENV LOG_FORMAT=json
 
 WORKDIR /app
 COPY --from=builder /app/target/release/bsc-token-monitor /usr/local/bin/bsc-token-monitor
-
-USER monitor
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${PORT:-8080}/health" || exit 1
 
-ENTRYPOINT ["/usr/local/bin/bsc-token-monitor"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
