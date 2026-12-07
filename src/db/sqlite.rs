@@ -1,0 +1,750 @@
+use crate::db::InsertTransferOutcome;
+use crate::types::{
+    MonitoredToken, NewTransferEvent, NotificationRecord, QueueCounts, RecentBlockRecord,
+    StatsSummary, TransferEventRecord, TransferTypeBreakdown,
+};
+use anyhow::{Context, Result};
+use sqlx::{Row, SqlitePool};
+
+pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
+    sqlx::migrate!("./migrations/sqlite")
+        .run(pool)
+        .await
+        .context("failed to run SQLite migrations")?;
+    Ok(())
+}
+
+pub async fn ping(pool: &SqlitePool) -> Result<()> {
+    sqlx::query("SELECT 1").execute(pool).await?;
+    Ok(())
+}
+
+pub async fn get_state(pool: &SqlitePool, key: &str) -> Result<Option<String>> {
+    let row = sqlx::query("SELECT value FROM system_state WHERE key = ?1")
+        .bind(key)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|r| r.get::<String, _>("value")))
+}
+
+pub async fn set_state(pool: &SqlitePool, key: &str, value: &str, now: i64) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO system_state (key, value, updated_at)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(key)
+    .bind(value)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn upsert_token(pool: &SqlitePool, token: &MonitoredToken) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO monitored_tokens
+            (address, checksum_address, name, symbol, decimals, min_transfer_amount, enabled, added_by, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ON CONFLICT (address) DO UPDATE SET
+            checksum_address = excluded.checksum_address,
+            name = excluded.name,
+            symbol = excluded.symbol,
+            decimals = excluded.decimals,
+            enabled = excluded.enabled,
+            updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&token.address)
+    .bind(&token.checksum_address)
+    .bind(&token.name)
+    .bind(&token.symbol)
+    .bind(i64::from(token.decimals))
+    .bind(&token.min_transfer_amount)
+    .bind(if token.enabled { 1i64 } else { 0i64 })
+    .bind(token.added_by)
+    .bind(token.created_at)
+    .bind(token.updated_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn disable_token(pool: &SqlitePool, address_lower: &str, now: i64) -> Result<bool> {
+    let res = sqlx::query(
+        "UPDATE monitored_tokens SET enabled = 0, updated_at = ?2 WHERE address = ?1 AND enabled = 1",
+    )
+    .bind(address_lower)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn set_token_min_amount(
+    pool: &SqlitePool,
+    address_lower: &str,
+    min_amount: Option<&str>,
+    now: i64,
+) -> Result<bool> {
+    let res = sqlx::query(
+        "UPDATE monitored_tokens SET min_transfer_amount = ?2, updated_at = ?3 WHERE address = ?1",
+    )
+    .bind(address_lower)
+    .bind(min_amount)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+fn map_token_row(row: &sqlx::sqlite::SqliteRow) -> MonitoredToken {
+    let decimals: i64 = row.get("decimals");
+    let enabled: i64 = row.get("enabled");
+    MonitoredToken {
+        address: row.get("address"),
+        checksum_address: row.get("checksum_address"),
+        name: row.get("name"),
+        symbol: row.get("symbol"),
+        decimals: decimals.clamp(0, 255) as u8,
+        min_transfer_amount: row.get("min_transfer_amount"),
+        enabled: enabled != 0,
+        added_by: row.get("added_by"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+pub async fn list_tokens(pool: &SqlitePool, enabled_only: bool) -> Result<Vec<MonitoredToken>> {
+    let sql = if enabled_only {
+        "SELECT address, checksum_address, name, symbol, decimals, min_transfer_amount, enabled, added_by, created_at, updated_at FROM monitored_tokens WHERE enabled = 1 ORDER BY created_at ASC"
+    } else {
+        "SELECT address, checksum_address, name, symbol, decimals, min_transfer_amount, enabled, added_by, created_at, updated_at FROM monitored_tokens ORDER BY enabled DESC, created_at ASC"
+    };
+    let rows = sqlx::query(sql).fetch_all(pool).await?;
+    Ok(rows.iter().map(map_token_row).collect())
+}
+
+pub async fn get_token(pool: &SqlitePool, address_lower: &str) -> Result<Option<MonitoredToken>> {
+    let row = sqlx::query(
+        "SELECT address, checksum_address, name, symbol, decimals, min_transfer_amount, enabled, added_by, created_at, updated_at FROM monitored_tokens WHERE address = ?1",
+    )
+    .bind(address_lower)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.as_ref().map(map_token_row))
+}
+
+pub async fn count_events_for_token(pool: &SqlitePool, address_lower: &str) -> Result<i64> {
+    let row = sqlx::query(
+        "SELECT COUNT(*) AS cnt FROM transfer_events WHERE token_address = ?1 AND reorged = 0",
+    )
+    .bind(address_lower)
+    .fetch_one(pool)
+    .await?;
+    Ok(row.get("cnt"))
+}
+
+pub async fn upsert_recent_block(pool: &SqlitePool, block: &RecentBlockRecord) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO recent_blocks (block_number, block_hash, parent_hash, block_timestamp, processed_at)
+        VALUES (?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT (block_number) DO UPDATE SET
+            block_hash = excluded.block_hash,
+            parent_hash = excluded.parent_hash,
+            block_timestamp = excluded.block_timestamp,
+            processed_at = excluded.processed_at
+        "#,
+    )
+    .bind(block.block_number)
+    .bind(&block.block_hash)
+    .bind(&block.parent_hash)
+    .bind(block.block_timestamp)
+    .bind(block.processed_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_recent_blocks_from(
+    pool: &SqlitePool,
+    min_block: i64,
+) -> Result<Vec<RecentBlockRecord>> {
+    let rows = sqlx::query(
+        "SELECT block_number, block_hash, parent_hash, block_timestamp, processed_at FROM recent_blocks WHERE block_number >= ?1 ORDER BY block_number ASC",
+    )
+    .bind(min_block)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| RecentBlockRecord {
+            block_number: r.get("block_number"),
+            block_hash: r.get("block_hash"),
+            parent_hash: r.get("parent_hash"),
+            block_timestamp: r.get("block_timestamp"),
+            processed_at: r.get("processed_at"),
+        })
+        .collect())
+}
+
+pub async fn prune_recent_blocks_below(pool: &SqlitePool, min_block: i64) -> Result<u64> {
+    let res = sqlx::query("DELETE FROM recent_blocks WHERE block_number < ?1")
+        .bind(min_block)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
+fn map_transfer_row(row: &sqlx::sqlite::SqliteRow) -> TransferEventRecord {
+    let token_decimals: i64 = row.get("token_decimals");
+    let log_index: i64 = row.get("log_index");
+    let is_whale: i64 = row.get("is_whale");
+    let notified: i64 = row.get("notified");
+    let filtered_out: i64 = row.get("filtered_out");
+    let reorged: i64 = row.get("reorged");
+    TransferEventRecord {
+        id: row.get("id"),
+        tx_hash: row.get("tx_hash"),
+        log_index: log_index as i32,
+        block_number: row.get("block_number"),
+        block_hash: row.get("block_hash"),
+        block_timestamp: row.get("block_timestamp"),
+        token_address: row.get("token_address"),
+        token_symbol: row.get("token_symbol"),
+        token_decimals: token_decimals as i16,
+        from_address: row.get("from_address"),
+        to_address: row.get("to_address"),
+        amount_raw: row.get("amount_raw"),
+        amount_formatted: row.get("amount_formatted"),
+        usd_value: row.get("usd_value"),
+        transfer_type: row.get("transfer_type"),
+        is_whale: is_whale != 0,
+        from_balance: row.get("from_balance"),
+        to_balance: row.get("to_balance"),
+        detect_latency_ms: row.get("detect_latency_ms"),
+        source: row.get("source"),
+        notified: notified != 0,
+        filtered_out: filtered_out != 0,
+        reorged: reorged != 0,
+        created_at: row.get("created_at"),
+    }
+}
+
+pub async fn record_transfer_and_enqueue(
+    pool: &SqlitePool,
+    event: &NewTransferEvent,
+    notification: Option<(&str, &str, &str, i16)>,
+    now: i64,
+) -> Result<InsertTransferOutcome> {
+    let mut tx = pool.begin().await?;
+
+    let res = sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO transfer_events (
+            tx_hash, log_index, block_number, block_hash, block_timestamp,
+            token_address, token_symbol, token_decimals,
+            from_address, to_address, amount_raw, amount_formatted, usd_value,
+            transfer_type, is_whale, from_balance, to_balance,
+            detect_latency_ms, source, notified, filtered_out, reorged, created_at
+        )
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,0,?22)
+        "#,
+    )
+    .bind(&event.tx_hash)
+    .bind(i64::from(event.log_index))
+    .bind(event.block_number)
+    .bind(&event.block_hash)
+    .bind(event.block_timestamp)
+    .bind(&event.token_address)
+    .bind(&event.token_symbol)
+    .bind(i64::from(event.token_decimals))
+    .bind(&event.from_address)
+    .bind(&event.to_address)
+    .bind(&event.amount_raw)
+    .bind(&event.amount_formatted)
+    .bind(&event.usd_value)
+    .bind(&event.transfer_type)
+    .bind(if event.is_whale { 1i64 } else { 0i64 })
+    .bind(&event.from_balance)
+    .bind(&event.to_balance)
+    .bind(event.detect_latency_ms)
+    .bind(&event.source)
+    .bind(if event.notified { 1i64 } else { 0i64 })
+    .bind(if event.filtered_out { 1i64 } else { 0i64 })
+    .bind(event.created_at)
+    .execute(&mut *tx)
+    .await?;
+
+    if res.rows_affected() > 0 {
+        let id = res.last_insert_rowid();
+        if let Some((dedupe_key, chat_id, message_html, priority)) = notification {
+            sqlx::query(
+                r#"
+                INSERT OR IGNORE INTO notification_queue
+                    (dedupe_key, chat_id, message_html, priority, status, attempt_count, ambiguous_count, next_attempt_at, created_at, updated_at)
+                VALUES (?1, ?2, ?3, ?4, 'pending', 0, 0, ?5, ?5, ?5)
+                "#,
+            )
+            .bind(dedupe_key)
+            .bind(chat_id)
+            .bind(message_html)
+            .bind(i64::from(priority))
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        return Ok(InsertTransferOutcome::Inserted(id));
+    }
+
+    let updated = sqlx::query(
+        r#"
+        UPDATE transfer_events
+        SET block_number = ?3, block_hash = ?4, block_timestamp = ?5, reorged = 0
+        WHERE tx_hash = ?1 AND log_index = ?2 AND (reorged = 1 OR block_hash <> ?4)
+        "#,
+    )
+    .bind(&event.tx_hash)
+    .bind(i64::from(event.log_index))
+    .bind(event.block_number)
+    .bind(&event.block_hash)
+    .bind(event.block_timestamp)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    if updated.rows_affected() > 0 {
+        Ok(InsertTransferOutcome::ReinstatedAfterReorg)
+    } else {
+        Ok(InsertTransferOutcome::Duplicate)
+    }
+}
+
+pub async fn mark_event_reorged(
+    pool: &SqlitePool,
+    tx_hash: &str,
+    log_index: i32,
+) -> Result<Option<TransferEventRecord>> {
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query(
+        "SELECT * FROM transfer_events WHERE tx_hash = ?1 AND log_index = ?2 AND reorged = 0",
+    )
+    .bind(tx_hash)
+    .bind(i64::from(log_index))
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some(r) = row {
+        let mut rec = map_transfer_row(&r);
+        sqlx::query("UPDATE transfer_events SET reorged = 1 WHERE id = ?1")
+            .bind(rec.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        rec.reorged = true;
+        Ok(Some(rec))
+    } else {
+        tx.commit().await?;
+        Ok(None)
+    }
+}
+
+pub async fn mark_block_hash_reorged(
+    pool: &SqlitePool,
+    block_hash: &str,
+) -> Result<Vec<TransferEventRecord>> {
+    let mut tx = pool.begin().await?;
+    let rows = sqlx::query("SELECT * FROM transfer_events WHERE block_hash = ?1 AND reorged = 0")
+        .bind(block_hash)
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut records: Vec<TransferEventRecord> = rows.iter().map(map_transfer_row).collect();
+    if !records.is_empty() {
+        sqlx::query("UPDATE transfer_events SET reorged = 1 WHERE block_hash = ?1 AND reorged = 0")
+            .bind(block_hash)
+            .execute(&mut *tx)
+            .await?;
+        for rec in &mut records {
+            rec.reorged = true;
+        }
+    }
+    tx.commit().await?;
+    Ok(records)
+}
+
+pub async fn get_recent_transfers(
+    pool: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<TransferEventRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT * FROM transfer_events
+        WHERE reorged = 0
+        ORDER BY block_number DESC, log_index DESC
+        LIMIT ?1
+        "#,
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(map_transfer_row).collect())
+}
+
+pub async fn enqueue_notification(
+    pool: &SqlitePool,
+    dedupe_key: &str,
+    chat_id: &str,
+    message_html: &str,
+    priority: i16,
+    now: i64,
+) -> Result<bool> {
+    let res = sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO notification_queue
+            (dedupe_key, chat_id, message_html, priority, status, attempt_count, ambiguous_count, next_attempt_at, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, 'pending', 0, 0, ?5, ?5, ?5)
+        "#,
+    )
+    .bind(dedupe_key)
+    .bind(chat_id)
+    .bind(message_html)
+    .bind(i64::from(priority))
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+fn map_notification_row(row: &sqlx::sqlite::SqliteRow) -> NotificationRecord {
+    let priority: i64 = row.get("priority");
+    let attempt_count: i64 = row.get("attempt_count");
+    let ambiguous_count: i64 = row.get("ambiguous_count");
+    NotificationRecord {
+        id: row.get("id"),
+        dedupe_key: row.get("dedupe_key"),
+        chat_id: row.get("chat_id"),
+        message_html: row.get("message_html"),
+        priority: priority as i16,
+        status: row.get("status"),
+        attempt_count: attempt_count as i32,
+        ambiguous_count: ambiguous_count as i32,
+        next_attempt_at: row.get("next_attempt_at"),
+        lease_until: row.get("lease_until"),
+        telegram_message_id: row.get("telegram_message_id"),
+        last_error: row.get("last_error"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+pub async fn claim_next_notification(
+    pool: &SqlitePool,
+    now: i64,
+    lease_secs: i64,
+) -> Result<Option<NotificationRecord>> {
+    let lease_until = now + lease_secs;
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query(
+        r#"
+        SELECT * FROM notification_queue
+        WHERE status = 'pending' AND next_attempt_at <= ?1
+        ORDER BY priority DESC, next_attempt_at ASC, id ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(r) = row else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+
+    let mut rec = map_notification_row(&r);
+    let updated = sqlx::query(
+        r#"
+        UPDATE notification_queue
+        SET status = 'sending',
+            attempt_count = attempt_count + 1,
+            lease_until = ?2,
+            updated_at = ?3
+        WHERE id = ?1 AND status = 'pending'
+        "#,
+    )
+    .bind(rec.id)
+    .bind(lease_until)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    if updated.rows_affected() == 0 {
+        return Ok(None);
+    }
+
+    rec.status = "sending".to_string();
+    rec.attempt_count += 1;
+    rec.lease_until = Some(lease_until);
+    rec.updated_at = now;
+    Ok(Some(rec))
+}
+
+pub async fn recover_expired_leases(
+    pool: &SqlitePool,
+    now: i64,
+    max_retry_attempts: i32,
+    retry_on_ambiguous: bool,
+) -> Result<u64> {
+    let mut total = 0u64;
+    if retry_on_ambiguous {
+        let retry_res = sqlx::query(
+            r#"
+            UPDATE notification_queue
+            SET status = 'pending',
+                ambiguous_count = ambiguous_count + 1,
+                next_attempt_at = ?1 + 5,
+                lease_until = NULL,
+                last_error = 'recovered expired sending lease after crash/timeout (ambiguous send)',
+                updated_at = ?1
+            WHERE status = 'sending'
+              AND lease_until IS NOT NULL
+              AND lease_until <= ?1
+              AND attempt_count < ?2
+            "#,
+        )
+        .bind(now)
+        .bind(i64::from(max_retry_attempts))
+        .execute(pool)
+        .await?;
+        total += retry_res.rows_affected();
+    }
+
+    let dl_res = sqlx::query(
+        r#"
+        UPDATE notification_queue
+        SET status = 'dead_letter',
+            ambiguous_count = ambiguous_count + 1,
+            lease_until = NULL,
+            last_error = 'expired sending lease exceeded retry policy (ambiguous send)',
+            updated_at = ?1
+        WHERE status = 'sending'
+          AND lease_until IS NOT NULL
+          AND lease_until <= ?1
+        "#,
+    )
+    .bind(now)
+    .execute(pool)
+    .await?;
+    total += dl_res.rows_affected();
+    Ok(total)
+}
+
+pub async fn mark_notification_sent(
+    pool: &SqlitePool,
+    id: i64,
+    telegram_message_id: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE notification_queue
+        SET status = 'sent',
+            telegram_message_id = ?2,
+            lease_until = NULL,
+            last_error = NULL,
+            updated_at = ?3
+        WHERE id = ?1
+        "#,
+    )
+    .bind(id)
+    .bind(telegram_message_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn reschedule_notification(
+    pool: &SqlitePool,
+    id: i64,
+    next_attempt_at: i64,
+    error: &str,
+    consume_attempt: bool,
+    is_ambiguous: bool,
+    now: i64,
+) -> Result<()> {
+    let attempt_delta: i64 = if consume_attempt { 0 } else { -1 };
+    let amb_delta: i64 = if is_ambiguous { 1 } else { 0 };
+    sqlx::query(
+        r#"
+        UPDATE notification_queue
+        SET status = 'pending',
+            attempt_count = MAX(0, attempt_count + ?2),
+            ambiguous_count = ambiguous_count + ?3,
+            next_attempt_at = ?4,
+            lease_until = NULL,
+            last_error = ?5,
+            updated_at = ?6
+        WHERE id = ?1
+        "#,
+    )
+    .bind(id)
+    .bind(attempt_delta)
+    .bind(amb_delta)
+    .bind(next_attempt_at)
+    .bind(error)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn mark_notification_dead_letter(
+    pool: &SqlitePool,
+    id: i64,
+    error: &str,
+    now: i64,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE notification_queue
+        SET status = 'dead_letter',
+            lease_until = NULL,
+            last_error = ?2,
+            updated_at = ?3
+        WHERE id = ?1
+        "#,
+    )
+    .bind(id)
+    .bind(error)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_queue_counts(pool: &SqlitePool) -> Result<QueueCounts> {
+    let rows =
+        sqlx::query("SELECT status, COUNT(*) AS cnt FROM notification_queue GROUP BY status")
+            .fetch_all(pool)
+            .await?;
+    let mut counts = QueueCounts::default();
+    for r in rows {
+        let status: String = r.get("status");
+        let cnt: i64 = r.get("cnt");
+        match status.as_str() {
+            "pending" => counts.pending = cnt,
+            "sending" => counts.sending = cnt,
+            "sent" => counts.sent = cnt,
+            "dead_letter" => counts.dead_letter = cnt,
+            _ => {}
+        }
+    }
+    Ok(counts)
+}
+
+pub async fn prune_old_sent_notifications(pool: &SqlitePool, older_than: i64) -> Result<u64> {
+    let res =
+        sqlx::query("DELETE FROM notification_queue WHERE status = 'sent' AND updated_at < ?1")
+            .bind(older_than)
+            .execute(pool)
+            .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn increment_stat(pool: &SqlitePool, key: &str, delta: i64, now: i64) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO runtime_stats (stat_key, stat_value, updated_at)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT (stat_key) DO UPDATE SET
+            stat_value = runtime_stats.stat_value + excluded.stat_value,
+            updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(key)
+    .bind(delta)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_stats_summary(pool: &SqlitePool, today_start_utc: i64) -> Result<StatsSummary> {
+    let ev_row = sqlx::query(
+        r#"
+        SELECT
+            COUNT(*) AS total_events,
+            COALESCE(SUM(CASE WHEN created_at >= ?1 AND reorged = 0 THEN 1 ELSE 0 END), 0) AS today_events,
+            COALESCE(SUM(CASE WHEN notified = 1 THEN 1 ELSE 0 END), 0) AS notified_events,
+            COALESCE(SUM(CASE WHEN filtered_out = 1 THEN 1 ELSE 0 END), 0) AS filtered_events,
+            COALESCE(SUM(CASE WHEN reorged = 1 THEN 1 ELSE 0 END), 0) AS reorged_events,
+            COALESCE(SUM(CASE WHEN is_whale = 1 AND reorged = 0 THEN 1 ELSE 0 END), 0) AS whale_events,
+            MAX(created_at) AS last_event_at
+        FROM transfer_events
+        "#,
+    )
+    .bind(today_start_utc)
+    .fetch_one(pool)
+    .await?;
+
+    let type_rows = sqlx::query(
+        "SELECT transfer_type, COUNT(*) AS cnt FROM transfer_events WHERE reorged = 0 GROUP BY transfer_type",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut breakdown = TransferTypeBreakdown::default();
+    for r in type_rows {
+        let t: String = r.get("transfer_type");
+        let cnt: i64 = r.get("cnt");
+        match t.as_str() {
+            "transfer" => breakdown.transfer = cnt,
+            "buy" => breakdown.buy = cnt,
+            "sell" => breakdown.sell = cnt,
+            "mint" => breakdown.mint = cnt,
+            "burn" => breakdown.burn = cnt,
+            _ => breakdown.unknown += cnt,
+        }
+    }
+
+    let queue = get_queue_counts(pool).await?;
+
+    let stat_rows = sqlx::query("SELECT stat_key, stat_value FROM runtime_stats")
+        .fetch_all(pool)
+        .await?;
+    let mut summary = StatsSummary {
+        total_events: ev_row.get("total_events"),
+        today_events: ev_row.get("today_events"),
+        notified_events: ev_row.get("notified_events"),
+        filtered_events: ev_row.get("filtered_events"),
+        reorged_events: ev_row.get("reorged_events"),
+        whale_events: ev_row.get("whale_events"),
+        type_breakdown: breakdown,
+        queue,
+        last_event_at: ev_row.get("last_event_at"),
+        ..Default::default()
+    };
+
+    for r in stat_rows {
+        let k: String = r.get("stat_key");
+        let v: i64 = r.get("stat_value");
+        match k.as_str() {
+            "ws_reconnects" => summary.ws_reconnects = v,
+            "http_backfill_runs" => summary.http_backfill_runs = v,
+            "http_backfill_events" => summary.http_backfill_events = v,
+            "rpc_errors" => summary.rpc_errors = v,
+            "notifications_sent" => summary.notifications_sent = v,
+            "notifications_failed" => summary.notifications_failed = v,
+            _ => {}
+        }
+    }
+
+    Ok(summary)
+}

@@ -1,0 +1,538 @@
+use alloy_primitives::{address, b256, Address, B256, U256};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+
+pub const BSC_CHAIN_ID: u64 = 56;
+
+/// keccak256("Transfer(address,address,uint256)")
+pub const TRANSFER_EVENT_TOPIC: B256 =
+    b256!("ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
+
+/// PancakeSwap V2 / Uniswap V2: Swap(address,uint256,uint256,uint256,uint256,address)
+pub const SWAP_V2_TOPIC: B256 =
+    b256!("d78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822");
+
+/// Uniswap V3: Swap(address,address,int256,int256,uint160,uint128,int24)
+pub const SWAP_V3_TOPIC: B256 =
+    b256!("c42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67");
+
+/// PancakeSwap V3: Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)
+pub const PANCAKE_V3_SWAP_TOPIC: B256 =
+    b256!("19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83");
+
+/// V2 Mint(address,uint256,uint256)
+pub const MINT_V2_TOPIC: B256 =
+    b256!("4c209b5fc8ad50758f13e2e1088ba56a560dff690a1c6fef26394f4c03821c4f");
+
+/// V2 Burn(address,uint256,uint256,address)
+pub const BURN_V2_TOPIC: B256 =
+    b256!("dccd412f0b1252819cb1fd330b93224ca42612892bb3f4f789976e6d81936496");
+
+/// V3 Mint(address,address,int24,int24,uint128,uint256,uint256)
+pub const MINT_V3_TOPIC: B256 =
+    b256!("7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde");
+
+/// V3 Burn(address,int24,int24,uint128,uint256,uint256)
+pub const BURN_V3_TOPIC: B256 =
+    b256!("0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c");
+
+pub const ZERO_ADDRESS: Address = address!("0000000000000000000000000000000000000000");
+pub const DEAD_ADDRESS: Address = address!("000000000000000000000000000000000000dEaD");
+
+pub const ERC20_NAME_SELECTOR: &str = "0x06fdde03";
+pub const ERC20_SYMBOL_SELECTOR: &str = "0x95d89b41";
+pub const ERC20_DECIMALS_SELECTOR: &str = "0x313ce567";
+pub const ERC20_BALANCE_OF_PREFIX: &str = "0x70a08231";
+
+/// Lowercase canonical 0x-prefixed hex representation of an Address (for DB keys).
+pub fn address_key(addr: Address) -> String {
+    format!("{addr:#x}")
+}
+
+/// EIP-55 checksummed 0x-prefixed address string (for display and copy).
+pub fn address_checksum(addr: Address) -> String {
+    addr.to_checksum(None)
+}
+
+/// Parse an Ethereum/BSC address string strictly.
+pub fn parse_address(s: &str) -> Result<Address> {
+    let trimmed = s.trim();
+    Address::from_str(trimmed).with_context(|| format!("invalid BSC address: {trimmed}"))
+}
+
+/// Encode `balanceOf(address)` calldata.
+pub fn encode_balance_of(account: Address) -> String {
+    format!(
+        "{}000000000000000000000000{}",
+        ERC20_BALANCE_OF_PREFIX,
+        hex::encode(account.as_slice())
+    )
+}
+
+/// Decode hex string (with optional `0x` prefix) into bytes.
+pub fn decode_hex_bytes(hex_str: &str) -> Result<Vec<u8>> {
+    let stripped = hex_str
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| hex_str.trim().strip_prefix("0X"))
+        .unwrap_or(hex_str.trim());
+    if stripped.is_empty() {
+        return Ok(Vec::new());
+    }
+    hex::decode(stripped).context("invalid hex bytes")
+}
+
+/// Parse a `0x`-prefixed hex quantity into `u64`.
+pub fn parse_hex_u64(hex_str: &str) -> Result<u64> {
+    let stripped = hex_str
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| hex_str.trim().strip_prefix("0X"))
+        .unwrap_or(hex_str.trim());
+    if stripped.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(stripped, 16).with_context(|| format!("invalid hex u64: {hex_str}"))
+}
+
+/// Parse a `0x`-prefixed hex quantity into `U256`.
+pub fn parse_hex_u256(hex_str: &str) -> Result<U256> {
+    let stripped = hex_str
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| hex_str.trim().strip_prefix("0X"))
+        .unwrap_or(hex_str.trim());
+    if stripped.is_empty() {
+        return Ok(U256::ZERO);
+    }
+    U256::from_str_radix(stripped, 16).with_context(|| format!("invalid hex U256: {hex_str}"))
+}
+
+/// Decode ABI-encoded `string` OR legacy `bytes32` return value from ERC-20 `name()` / `symbol()`.
+pub fn decode_abi_string(hex_str: &str) -> Result<String> {
+    let bytes = decode_hex_bytes(hex_str)?;
+    if bytes.is_empty() {
+        bail!("empty ABI string response");
+    }
+
+    // Standard dynamic ABI string: offset (32B) + length (32B) + utf8 bytes
+    if bytes.len() >= 64 {
+        let offset = U256::from_be_slice(&bytes[0..32]);
+        if offset == U256::from(32u64) {
+            let len_u256 = U256::from_be_slice(&bytes[32..64]);
+            if let Ok(len) = usize::try_from(len_u256) {
+                if 64 + len <= bytes.len() {
+                    let s = String::from_utf8_lossy(&bytes[64..64 + len])
+                        .trim_matches('\0')
+                        .trim()
+                        .to_string();
+                    if !s.is_empty() {
+                        return Ok(s);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback for legacy bytes32 tokens (e.g., MKR-style)
+    if bytes.len() == 32 {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(32);
+        let s = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
+        if !s.is_empty() {
+            return Ok(s);
+        }
+    }
+
+    Err(anyhow!("could not decode ABI string from {hex_str}"))
+}
+
+/// Decode ABI-encoded `uint8` (`decimals()`).
+pub fn decode_abi_u8(hex_str: &str) -> Result<u8> {
+    let val = parse_hex_u256(hex_str)?;
+    u8::try_from(val).map_err(|_| anyhow!("decimals value {val} exceeds u8"))
+}
+
+/// Decode ABI-encoded `uint256` (`balanceOf()`).
+pub fn decode_abi_u256(hex_str: &str) -> Result<U256> {
+    let bytes = decode_hex_bytes(hex_str)?;
+    if bytes.is_empty() {
+        bail!("empty ABI uint256 response");
+    }
+    if bytes.len() > 32 {
+        bail!("ABI uint256 response too long: {} bytes", bytes.len());
+    }
+    Ok(U256::from_be_slice(&bytes))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferType {
+    Transfer,
+    Buy,
+    Sell,
+    Mint,
+    Burn,
+    Unknown,
+}
+
+impl TransferType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TransferType::Transfer => "transfer",
+            TransferType::Buy => "buy",
+            TransferType::Sell => "sell",
+            TransferType::Mint => "mint",
+            TransferType::Burn => "burn",
+            TransferType::Unknown => "unknown",
+        }
+    }
+
+    pub fn zh_label(&self) -> &'static str {
+        match self {
+            TransferType::Transfer => "普通转账",
+            TransferType::Buy => "买入",
+            TransferType::Sell => "卖出",
+            TransferType::Mint => "铸造",
+            TransferType::Burn => "销毁",
+            TransferType::Unknown => "未知",
+        }
+    }
+}
+
+impl FromStr for TransferType {
+    type Err = ();
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Ok(match s {
+            "transfer" => TransferType::Transfer,
+            "buy" => TransferType::Buy,
+            "sell" => TransferType::Sell,
+            "mint" => TransferType::Mint,
+            "burn" => TransferType::Burn,
+            _ => TransferType::Unknown,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventSource {
+    Ws,
+    HttpBackfill,
+}
+
+impl EventSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EventSource::Ws => "ws",
+            EventSource::HttpBackfill => "http_backfill",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitoredToken {
+    /// Lowercase 0x address key
+    pub address: String,
+    /// EIP-55 checksummed address
+    pub checksum_address: String,
+    pub name: String,
+    pub symbol: String,
+    pub decimals: u8,
+    /// Optional per-token override threshold (exact decimal string)
+    pub min_transfer_amount: Option<String>,
+    pub enabled: bool,
+    pub added_by: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl MonitoredToken {
+    pub fn parsed_address(&self) -> Result<Address> {
+        parse_address(&self.address)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcLog {
+    pub address: String,
+    pub topics: Vec<String>,
+    pub data: String,
+    pub block_number: Option<String>,
+    pub transaction_hash: Option<String>,
+    pub log_index: Option<String>,
+    pub block_hash: Option<String>,
+    #[serde(default)]
+    pub removed: bool,
+    /// Newer Geth/BSC RPC nodes include blockTimestamp in log objects.
+    pub block_timestamp: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedTransferLog {
+    pub token_address: Address,
+    pub from: Address,
+    pub to: Address,
+    pub amount: U256,
+    pub tx_hash: B256,
+    pub log_index: u32,
+    pub block_number: u64,
+    pub block_hash: B256,
+    pub block_timestamp: Option<u64>,
+    pub removed: bool,
+    pub detected_at_ms: i64,
+    pub source: EventSource,
+}
+
+/// Strictly validate and parse an ERC-20 Transfer log.
+/// Rejects pending logs (missing blockNumber/txHash/logIndex), non-Transfer topics,
+/// ERC-721 4-topic Transfer logs, or malformed data payloads.
+pub fn parse_transfer_log(
+    log: &RpcLog,
+    source: EventSource,
+    detected_at_ms: i64,
+) -> Option<ParsedTransferLog> {
+    // ERC-20 Transfer has exactly 3 indexed topics: [topic0, from, to]
+    if log.topics.len() != 3 {
+        return None;
+    }
+    let topic0 = B256::from_str(&log.topics[0]).ok()?;
+    if topic0 != TRANSFER_EVENT_TOPIC {
+        return None;
+    }
+
+    let token_address = Address::from_str(&log.address).ok()?;
+    let from_topic = B256::from_str(&log.topics[1]).ok()?;
+    let to_topic = B256::from_str(&log.topics[2]).ok()?;
+    let from = Address::from_slice(&from_topic.as_slice()[12..32]);
+    let to = Address::from_slice(&to_topic.as_slice()[12..32]);
+
+    let data_bytes = decode_hex_bytes(&log.data).ok()?;
+    if data_bytes.len() != 32 {
+        return None;
+    }
+    let amount = U256::from_be_slice(&data_bytes);
+
+    let tx_hash = B256::from_str(log.transaction_hash.as_deref()?).ok()?;
+    let block_hash = B256::from_str(log.block_hash.as_deref()?).ok()?;
+    let block_number = parse_hex_u64(log.block_number.as_deref()?).ok()?;
+    let log_index_u64 = parse_hex_u64(log.log_index.as_deref()?).ok()?;
+    let log_index = u32::try_from(log_index_u64).ok()?;
+    let block_timestamp = log
+        .block_timestamp
+        .as_deref()
+        .and_then(|ts| parse_hex_u64(ts).ok());
+
+    Some(ParsedTransferLog {
+        token_address,
+        from,
+        to,
+        amount,
+        tx_hash,
+        log_index,
+        block_number,
+        block_hash,
+        block_timestamp,
+        removed: log.removed,
+        detected_at_ms,
+        source,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcBlockHeader {
+    pub number: String,
+    pub hash: String,
+    pub parent_hash: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcReceipt {
+    pub transaction_hash: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub status: Option<String>,
+    #[serde(default)]
+    pub logs: Vec<RpcLog>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferEventRecord {
+    pub id: i64,
+    pub tx_hash: String,
+    pub log_index: i32,
+    pub block_number: i64,
+    pub block_hash: String,
+    pub block_timestamp: i64,
+    pub token_address: String,
+    pub token_symbol: String,
+    pub token_decimals: i16,
+    pub from_address: String,
+    pub to_address: String,
+    pub amount_raw: String,
+    pub amount_formatted: String,
+    pub usd_value: Option<String>,
+    pub transfer_type: String,
+    pub is_whale: bool,
+    pub from_balance: Option<String>,
+    pub to_balance: Option<String>,
+    pub detect_latency_ms: i64,
+    pub source: String,
+    pub notified: bool,
+    pub filtered_out: bool,
+    pub reorged: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewTransferEvent {
+    pub tx_hash: String,
+    pub log_index: i32,
+    pub block_number: i64,
+    pub block_hash: String,
+    pub block_timestamp: i64,
+    pub token_address: String,
+    pub token_symbol: String,
+    pub token_decimals: i16,
+    pub from_address: String,
+    pub to_address: String,
+    pub amount_raw: String,
+    pub amount_formatted: String,
+    pub usd_value: Option<String>,
+    pub transfer_type: String,
+    pub is_whale: bool,
+    pub from_balance: Option<String>,
+    pub to_balance: Option<String>,
+    pub detect_latency_ms: i64,
+    pub source: String,
+    pub notified: bool,
+    pub filtered_out: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecentBlockRecord {
+    pub block_number: i64,
+    pub block_hash: String,
+    pub parent_hash: String,
+    pub block_timestamp: i64,
+    pub processed_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NotificationRecord {
+    pub id: i64,
+    pub dedupe_key: String,
+    pub chat_id: String,
+    pub message_html: String,
+    pub priority: i16,
+    pub status: String,
+    pub attempt_count: i32,
+    pub ambiguous_count: i32,
+    pub next_attempt_at: i64,
+    pub lease_until: Option<i64>,
+    pub telegram_message_id: Option<i64>,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QueueCounts {
+    pub pending: i64,
+    pub sending: i64,
+    pub sent: i64,
+    pub dead_letter: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TransferTypeBreakdown {
+    pub transfer: i64,
+    pub buy: i64,
+    pub sell: i64,
+    pub mint: i64,
+    pub burn: i64,
+    pub unknown: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StatsSummary {
+    pub total_events: i64,
+    pub today_events: i64,
+    pub notified_events: i64,
+    pub filtered_events: i64,
+    pub reorged_events: i64,
+    pub whale_events: i64,
+    pub type_breakdown: TransferTypeBreakdown,
+    pub queue: QueueCounts,
+    pub ws_reconnects: i64,
+    pub http_backfill_runs: i64,
+    pub http_backfill_events: i64,
+    pub rpc_errors: i64,
+    pub notifications_sent: i64,
+    pub notifications_failed: i64,
+    pub last_event_at: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_abi_string_standard_and_bytes32() {
+        // Real Predict response from BSC
+        let predict_hex = "0x000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000075072656469637400000000000000000000000000000000000000000000000000";
+        assert_eq!(decode_abi_string(predict_hex).unwrap(), "Predict");
+
+        // Legacy bytes32 "MKR\0..."
+        let mkr_hex = "0x4d4b520000000000000000000000000000000000000000000000000000000000";
+        assert_eq!(decode_abi_string(mkr_hex).unwrap(), "MKR");
+
+        assert_eq!(
+            decode_abi_u8("0x0000000000000000000000000000000000000000000000000000000000000012")
+                .unwrap(),
+            18
+        );
+    }
+
+    #[test]
+    fn test_parse_transfer_log_valid_and_rejects_erc721() {
+        let log = RpcLog {
+            address: "0x8888cef3923385c7f90ade66d09f41fb16668888".to_string(),
+            topics: vec![
+                format!("{TRANSFER_EVENT_TOPIC:#x}"),
+                "0x0000000000000000000000001111111111111111111111111111111111111111".to_string(),
+                "0x0000000000000000000000002222222222222222222222222222222222222222".to_string(),
+            ],
+            data: "0x0000000000000000000000000000000000000000000000000de0b6b3a7640000".to_string(),
+            block_number: Some("0x100".to_string()),
+            transaction_hash: Some(
+                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            ),
+            log_index: Some("0x5".to_string()),
+            block_hash: Some(
+                "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            ),
+            removed: false,
+            block_timestamp: Some("0x67000000".to_string()),
+        };
+
+        let parsed = parse_transfer_log(&log, EventSource::Ws, 1728053248500).unwrap();
+        assert_eq!(parsed.amount, U256::from(1_000_000_000_000_000_000u64));
+        assert_eq!(parsed.block_number, 256);
+        assert_eq!(parsed.log_index, 5);
+        assert_eq!(parsed.block_timestamp, Some(0x67000000));
+
+        // ERC-721 Transfer has 4 topics and empty data -> must be rejected
+        let mut nft_log = log.clone();
+        nft_log
+            .topics
+            .push("0x0000000000000000000000000000000000000000000000000000000000000001".to_string());
+        nft_log.data = "0x".to_string();
+        assert!(parse_transfer_log(&nft_log, EventSource::Ws, 0).is_none());
+    }
+}
