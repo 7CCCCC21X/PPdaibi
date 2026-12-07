@@ -478,6 +478,130 @@ pub struct StatsSummary {
     pub last_event_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddressRule {
+    /// Lowercase 0x address key
+    pub address: String,
+    /// EIP-55 checksummed address
+    pub checksum_address: String,
+    pub label: Option<String>,
+    pub is_watched: bool,
+    pub is_ignored: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopAddressStat {
+    pub address: String,
+    pub label: Option<String>,
+    pub tx_count: i64,
+    pub total_usd: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PeriodSummary {
+    pub hours: u32,
+    pub total_events: i64,
+    pub buy_count: i64,
+    pub sell_count: i64,
+    pub transfer_count: i64,
+    pub mint_count: i64,
+    pub burn_count: i64,
+    pub unknown_count: i64,
+    pub whale_count: i64,
+    pub buy_usd_total: String,
+    pub sell_usd_total: String,
+    pub total_usd_volume: String,
+    pub top_senders: Vec<TopAddressStat>,
+    pub top_receivers: Vec<TopAddressStat>,
+}
+
+pub const ALL_TRANSFER_TYPES: [TransferType; 6] = [
+    TransferType::Buy,
+    TransferType::Sell,
+    TransferType::Transfer,
+    TransferType::Mint,
+    TransferType::Burn,
+    TransferType::Unknown,
+];
+
+/// Parse comma-separated transfer types (supports `all` or English/Chinese aliases).
+pub fn parse_notify_types(raw: &str) -> Result<std::collections::HashSet<String>> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "all" || trimmed == "全部" {
+        return Ok(ALL_TRANSFER_TYPES
+            .iter()
+            .map(|t| t.as_str().to_string())
+            .collect());
+    }
+    let mut set = std::collections::HashSet::new();
+    for part in trimmed.split([',', ' ', '，']) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let canonical = match p {
+            "buy" | "买入" => "buy",
+            "sell" | "卖出" => "sell",
+            "transfer" | "普通转账" | "转账" => "transfer",
+            "mint" | "铸造" => "mint",
+            "burn" | "销毁" => "burn",
+            "unknown" | "未知" => "unknown",
+            other => bail!(
+                "无效的交易类型 '{other}'，支持: buy, sell, transfer, mint, burn, unknown 或 all"
+            ),
+        };
+        set.insert(canonical.to_string());
+    }
+    if set.is_empty() {
+        bail!("至少需要启用一种交易类型，或使用 all 启用全部类型");
+    }
+    Ok(set)
+}
+
+pub fn format_notify_types_csv(set: &std::collections::HashSet<String>) -> String {
+    ALL_TRANSFER_TYPES
+        .iter()
+        .filter(|t| set.contains(t.as_str()))
+        .map(|t| t.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Parse Beijing time (UTC+8) daily digest hours (e.g., "09,21" or "off"/"").
+pub fn parse_daily_report_hours(raw: &str) -> Result<Vec<u8>> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "off" || trimmed == "none" || trimmed == "关闭" {
+        return Ok(Vec::new());
+    }
+    let mut hours = Vec::new();
+    for part in trimmed.split([',', ' ', '，']) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let h: u8 = p
+            .parse()
+            .with_context(|| format!("无效的小时值 '{p}'，应为 0-23 的整数"))?;
+        if h > 23 {
+            bail!("小时值 {h} 超出范围 (0-23)");
+        }
+        if !hours.contains(&h) {
+            hours.push(h);
+        }
+    }
+    hours.sort_unstable();
+    Ok(hours)
+}
+
+pub fn format_daily_report_hours(hours: &[u8]) -> String {
+    hours
+        .iter()
+        .map(|h| format!("{h:02}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

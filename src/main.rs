@@ -5,8 +5,9 @@ use bsc_token_monitor::db::Database;
 use bsc_token_monitor::enrich::price::PriceService;
 use bsc_token_monitor::enrich::EnrichmentService;
 use bsc_token_monitor::health::{run_health_server, HealthState};
+use bsc_token_monitor::monitor::digest::DigestScheduler;
 use bsc_token_monitor::monitor::reconciler::BlockReconciler;
-use bsc_token_monitor::monitor::{EventProcessor, MonitorState};
+use bsc_token_monitor::monitor::{EventProcessor, MonitorRuntimeConfig, MonitorState};
 use bsc_token_monitor::rpc::http::HttpRpcPool;
 use bsc_token_monitor::rpc::ws::WsSubscriber;
 use bsc_token_monitor::rpc::RpcRuntimeState;
@@ -14,7 +15,10 @@ use bsc_token_monitor::telegram::commands::CommandHandler;
 use bsc_token_monitor::telegram::dispatcher::NotificationDispatcher;
 use bsc_token_monitor::telegram::formatter::format_startup_message;
 use bsc_token_monitor::telegram::TelegramClient;
-use bsc_token_monitor::types::{address_key, parse_hex_u64, RecentBlockRecord};
+use bsc_token_monitor::types::{
+    address_key, format_daily_report_hours, format_notify_types_csv, parse_daily_report_hours,
+    parse_hex_u64, parse_notify_types, RecentBlockRecord,
+};
 use chrono::Utc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -82,7 +86,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    // 4. Load persisted state (paused, min_transfer_amount, enabled tokens, last_processed_block)
+    // 4. Load persisted state (paused, thresholds, type filter, digest schedule, address rules, tokens)
     let paused = db.is_paused().await?;
     let min_transfer_amount = match db.get_min_transfer_amount().await? {
         Some(saved) => saved,
@@ -91,6 +95,41 @@ async fn main() -> Result<()> {
             cfg.min_transfer_amount.clone()
         }
     };
+    let whale_threshold_usd = match db.get_whale_threshold_usd().await? {
+        Some(saved) => saved,
+        None => {
+            db.set_whale_threshold_usd(cfg.whale_threshold_usd).await?;
+            cfg.whale_threshold_usd
+        }
+    };
+    let whale_threshold_amount = match db.get_whale_threshold_amount().await? {
+        Some(saved) => saved,
+        None => {
+            db.set_whale_threshold_amount(cfg.whale_threshold_amount.as_deref())
+                .await?;
+            cfg.whale_threshold_amount.clone()
+        }
+    };
+    let notify_types = match db.get_notify_types().await? {
+        Some(saved) => {
+            parse_notify_types(&saved).unwrap_or_else(|_| MonitorRuntimeConfig::default_all_types())
+        }
+        None => {
+            let defaults = MonitorRuntimeConfig::default_all_types();
+            db.set_notify_types(&format_notify_types_csv(&defaults))
+                .await?;
+            defaults
+        }
+    };
+    let daily_report_hours = match db.get_daily_report_hours().await? {
+        Some(saved) => parse_daily_report_hours(&saved).unwrap_or_default(),
+        None => {
+            db.set_daily_report_hours(&format_daily_report_hours(&cfg.daily_report_hours))
+                .await?;
+            cfg.daily_report_hours.clone()
+        }
+    };
+    let address_rules = db.list_address_rules().await?;
     let enabled_tokens = db.list_enabled_tokens().await?;
 
     let latest_block = http_pool
@@ -135,8 +174,16 @@ async fn main() -> Result<()> {
     rpc_state.update_latest_chain_block(latest_block);
     rpc_state.set_last_processed_block(start_block);
 
+    let runtime_cfg = MonitorRuntimeConfig {
+        paused,
+        min_transfer_amount: min_transfer_amount.clone(),
+        whale_threshold_usd,
+        whale_threshold_amount,
+        notify_types,
+        daily_report_hours,
+    };
     let (monitor_state, tokens_rx) =
-        MonitorState::new(enabled_tokens.clone(), paused, min_transfer_amount.clone());
+        MonitorState::with_config(enabled_tokens.clone(), address_rules, runtime_cfg);
 
     let price_service = PriceService::new(
         cfg.dexscreener_api_base_url.clone(),
@@ -212,13 +259,14 @@ async fn main() -> Result<()> {
     // 7. Spawn independent background tasks
     let mut handles = Vec::new();
 
-    // Healthcheck HTTP server
+    // Healthcheck & Web Console HTTP server
     {
         let health_state = HealthState {
             cfg: Arc::clone(&cfg),
             db: db.clone(),
             http_pool: Arc::clone(&http_pool),
             enrichment: Arc::clone(&enrichment),
+            processor: Arc::clone(&processor),
             rpc_state: Arc::clone(&rpc_state),
             monitor_state: Arc::clone(&monitor_state),
             tg: Arc::clone(&tg_client),
@@ -291,6 +339,20 @@ async fn main() -> Result<()> {
         }));
     }
 
+    // Scheduled Beijing-time daily 24h flow digest
+    {
+        let digest = DigestScheduler::new(
+            Arc::clone(&cfg),
+            db.clone(),
+            Arc::clone(&monitor_state),
+            Arc::clone(&wake_dispatcher),
+            shutdown_rx.clone(),
+        );
+        handles.push(tokio::spawn(async move {
+            digest.run().await;
+        }));
+    }
+
     // Telegram admin command handler
     {
         let cmd_handler = CommandHandler::new(
@@ -299,6 +361,7 @@ async fn main() -> Result<()> {
             Arc::clone(&tg_client),
             Arc::clone(&http_pool),
             Arc::clone(&enrichment),
+            Arc::clone(&processor),
             Arc::clone(&monitor_state),
             Arc::clone(&rpc_state),
             started_at,

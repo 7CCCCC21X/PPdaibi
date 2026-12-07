@@ -1,15 +1,18 @@
 mod postgres;
 mod sqlite;
 
+use crate::math::format_usd;
 use crate::types::{
-    MonitoredToken, NewTransferEvent, NotificationRecord, QueueCounts, RecentBlockRecord,
-    StatsSummary, TransferEventRecord,
+    AddressRule, MonitoredToken, NewTransferEvent, NotificationRecord, PeriodSummary, QueueCounts,
+    RecentBlockRecord, StatsSummary, TopAddressStat, TransferEventRecord,
 };
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
+use rust_decimal::Decimal;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{PgPool, SqlitePool};
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -18,6 +21,10 @@ const STATE_LAST_PROCESSED_BLOCK: &str = "last_processed_block";
 const STATE_PAUSED: &str = "paused";
 const STATE_MIN_TRANSFER_AMOUNT: &str = "min_transfer_amount";
 const STATE_TELEGRAM_UPDATE_OFFSET: &str = "telegram_update_offset";
+const STATE_WHALE_THRESHOLD_USD: &str = "whale_threshold_usd";
+const STATE_WHALE_THRESHOLD_AMOUNT: &str = "whale_threshold_amount";
+const STATE_NOTIFY_TYPES: &str = "notify_types";
+const STATE_DAILY_REPORT_HOURS: &str = "daily_report_hours";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertTransferOutcome {
@@ -454,6 +461,213 @@ impl Database {
             DbBackend::Postgres(p) => postgres::increment_stat(p, key, delta, now).await,
             DbBackend::Sqlite(p) => sqlite::increment_stat(p, key, delta, now).await,
         }
+    }
+
+    pub async fn get_whale_threshold_usd(&self) -> Result<Option<Option<Decimal>>> {
+        match self.get_state(STATE_WHALE_THRESHOLD_USD).await? {
+            None => Ok(None),
+            Some(v) if v.trim().is_empty() || v.trim() == "0" => Ok(Some(None)),
+            Some(v) => Ok(Some(Some(
+                Decimal::from_str(v.trim()).context("invalid whale_threshold_usd in DB")?,
+            ))),
+        }
+    }
+
+    pub async fn set_whale_threshold_usd(&self, threshold: Option<Decimal>) -> Result<()> {
+        let val = match threshold {
+            Some(d) if d > Decimal::ZERO => d.normalize().to_string(),
+            _ => "0".to_string(),
+        };
+        self.set_state(STATE_WHALE_THRESHOLD_USD, &val).await
+    }
+
+    pub async fn get_whale_threshold_amount(&self) -> Result<Option<Option<String>>> {
+        match self.get_state(STATE_WHALE_THRESHOLD_AMOUNT).await? {
+            None => Ok(None),
+            Some(v) if v.trim().is_empty() || v.trim() == "0" => Ok(Some(None)),
+            Some(v) => Ok(Some(Some(v))),
+        }
+    }
+
+    pub async fn set_whale_threshold_amount(&self, threshold: Option<&str>) -> Result<()> {
+        let val = match threshold {
+            Some(s) if !s.trim().is_empty() && s.trim() != "0" => s.trim(),
+            _ => "0",
+        };
+        self.set_state(STATE_WHALE_THRESHOLD_AMOUNT, val).await
+    }
+
+    pub async fn get_notify_types(&self) -> Result<Option<String>> {
+        self.get_state(STATE_NOTIFY_TYPES).await
+    }
+
+    pub async fn set_notify_types(&self, csv: &str) -> Result<()> {
+        self.set_state(STATE_NOTIFY_TYPES, csv).await
+    }
+
+    pub async fn get_daily_report_hours(&self) -> Result<Option<String>> {
+        self.get_state(STATE_DAILY_REPORT_HOURS).await
+    }
+
+    pub async fn set_daily_report_hours(&self, csv: &str) -> Result<()> {
+        self.set_state(STATE_DAILY_REPORT_HOURS, csv).await
+    }
+
+    pub async fn upsert_address_rule(&self, rule: &AddressRule) -> Result<()> {
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::upsert_address_rule(p, rule).await,
+            DbBackend::Sqlite(p) => sqlite::upsert_address_rule(p, rule).await,
+        }
+    }
+
+    pub async fn delete_address_rule(&self, address_lower: &str) -> Result<bool> {
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::delete_address_rule(p, address_lower).await,
+            DbBackend::Sqlite(p) => sqlite::delete_address_rule(p, address_lower).await,
+        }
+    }
+
+    pub async fn list_address_rules(&self) -> Result<Vec<AddressRule>> {
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::list_address_rules(p).await,
+            DbBackend::Sqlite(p) => sqlite::list_address_rules(p).await,
+        }
+    }
+
+    pub async fn get_address_rule(&self, address_lower: &str) -> Result<Option<AddressRule>> {
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::get_address_rule(p, address_lower).await,
+            DbBackend::Sqlite(p) => sqlite::get_address_rule(p, address_lower).await,
+        }
+    }
+
+    pub async fn clear_dead_letter_notifications(&self) -> Result<u64> {
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::clear_dead_letter_notifications(p).await,
+            DbBackend::Sqlite(p) => sqlite::clear_dead_letter_notifications(p).await,
+        }
+    }
+
+    pub async fn get_transfers_since(
+        &self,
+        since_utc_secs: i64,
+        limit: i64,
+    ) -> Result<Vec<TransferEventRecord>> {
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::get_transfers_since(p, since_utc_secs, limit).await,
+            DbBackend::Sqlite(p) => sqlite::get_transfers_since(p, since_utc_secs, limit).await,
+        }
+    }
+
+    /// Compute exact Decimal USD flow & top active senders/receivers over the last `hours` hours.
+    pub async fn get_period_summary(
+        &self,
+        hours: u32,
+        labels: &HashMap<String, String>,
+    ) -> Result<PeriodSummary> {
+        let clamped_hours = hours.clamp(1, 168);
+        let since = Utc::now().timestamp() - i64::from(clamped_hours) * 3600;
+        let rows = self.get_transfers_since(since, 20_000).await?;
+
+        let mut summary = PeriodSummary {
+            hours: clamped_hours,
+            ..Default::default()
+        };
+        let mut buy_usd = Decimal::ZERO;
+        let mut sell_usd = Decimal::ZERO;
+        let mut total_usd = Decimal::ZERO;
+
+        // key: lowercase address -> (checksum_display, tx_count, usd_sum, has_usd)
+        let mut senders: HashMap<String, (String, i64, Decimal, bool)> = HashMap::new();
+        let mut receivers: HashMap<String, (String, i64, Decimal, bool)> = HashMap::new();
+        let zero_lower = "0x0000000000000000000000000000000000000000";
+
+        for ev in rows {
+            summary.total_events += 1;
+            if ev.is_whale {
+                summary.whale_count += 1;
+            }
+            let ev_usd = ev
+                .usd_value
+                .as_deref()
+                .and_then(|s| Decimal::from_str(s).ok());
+            if let Some(u) = ev_usd {
+                total_usd += u;
+            }
+            match ev.transfer_type.as_str() {
+                "buy" => {
+                    summary.buy_count += 1;
+                    if let Some(u) = ev_usd {
+                        buy_usd += u;
+                    }
+                }
+                "sell" => {
+                    summary.sell_count += 1;
+                    if let Some(u) = ev_usd {
+                        sell_usd += u;
+                    }
+                }
+                "transfer" => summary.transfer_count += 1,
+                "mint" => summary.mint_count += 1,
+                "burn" => summary.burn_count += 1,
+                _ => summary.unknown_count += 1,
+            }
+
+            let from_lower = ev.from_address.to_ascii_lowercase();
+            if from_lower != zero_lower {
+                let entry = senders
+                    .entry(from_lower)
+                    .or_insert_with(|| (ev.from_address.clone(), 0, Decimal::ZERO, false));
+                entry.1 += 1;
+                if let Some(u) = ev_usd {
+                    entry.2 += u;
+                    entry.3 = true;
+                }
+            }
+
+            let to_lower = ev.to_address.to_ascii_lowercase();
+            if to_lower != zero_lower {
+                let entry = receivers
+                    .entry(to_lower)
+                    .or_insert_with(|| (ev.to_address.clone(), 0, Decimal::ZERO, false));
+                entry.1 += 1;
+                if let Some(u) = ev_usd {
+                    entry.2 += u;
+                    entry.3 = true;
+                }
+            }
+        }
+
+        summary.buy_usd_total = format_usd(buy_usd);
+        summary.sell_usd_total = format_usd(sell_usd);
+        summary.total_usd_volume = format_usd(total_usd);
+
+        let build_top =
+            |map: HashMap<String, (String, i64, Decimal, bool)>| -> Vec<TopAddressStat> {
+                let mut items: Vec<(String, String, i64, Decimal, bool)> = map
+                    .into_iter()
+                    .map(|(lower, (disp, cnt, usd, has_usd))| (lower, disp, cnt, usd, has_usd))
+                    .collect();
+                items.sort_by(|a, b| {
+                    b.3.cmp(&a.3)
+                        .then_with(|| b.2.cmp(&a.2))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                items
+                    .into_iter()
+                    .take(5)
+                    .map(|(lower, disp, cnt, usd, has_usd)| TopAddressStat {
+                        address: disp,
+                        label: labels.get(&lower).cloned(),
+                        tx_count: cnt,
+                        total_usd: if has_usd { Some(format_usd(usd)) } else { None },
+                    })
+                    .collect()
+            };
+
+        summary.top_senders = build_top(senders);
+        summary.top_receivers = build_top(receivers);
+        Ok(summary)
     }
 
     pub async fn get_stats_summary(&self, today_start_utc: i64) -> Result<StatsSummary> {

@@ -82,11 +82,19 @@
 | `/pause` | 暂停转账提醒（持久化；后台继续同步区块与记录事件） |
 | `/resume` | 恢复转账提醒（持久化） |
 | `/stats` | 查看累计/今日统计、类型分布、队列计数、WS 重连与 HTTP 补查统计 |
+| `/summary [1h\|24h]` | 查看近 1h/24h 买卖资金估算总额与 Top 5 活跃转出/接收地址（自动关联地址标签） |
 | `/recent` | 查看最近 10 笔有效转账记录与 BscScan 链接 |
 | `/token` | 查看当前监控代币的名称、Symbol、Decimals、参考价格、阈值与捕获笔数 |
-| `/min 1000` | 设置全局最低提醒数量为 `1000`（支持小数，持久化） |
-| `/min 0` | 恢复全部金额提醒（任意非零转账均触发） |
+| `/min 1000` / `/min 0` | 设置全局最低提醒数量（支持小数，持久化）或恢复全部金额提醒 |
 | `/min <合约地址> <数量>` | 为指定代币设置独立的最低提醒数量 |
+| `/whale 5000` / `/whale amount 100000` | 热修改大额转账 USD / 代币数量预警阈值（填 `0` 关闭，即时持久化生效） |
+| `/types buy,sell` / `/types all` | 热切换推送的交易类型过滤（`buy,sell,transfer,mint,burn,unknown`） |
+| `/report 09,21` / `/report off` | 设置北京时间（UTC+8）每天定时推送 24h 资金简报的整点 |
+| `/labels` | 查看全部地址簿规则（标签备注 / ⭐ 重点盯盘 / 🚫 屏蔽地址） |
+| `/label <地址> <备注名>` / `/unlabel` | 为钱包/合约打备注标签，实时显示在 TG 提醒与网页列表 |
+| `/watch <地址> [备注名]` / `/unwatch` | 加入重点盯盘钱包：无视最低金额与类型过滤，触发 `⭐ 【重点钱包异动】` 并同步推送大额群 |
+| `/ignore <地址> [备注名]` / `/unignore` | 屏蔽噪声地址的 TG 提醒（仍静默入库，对手方为重点盯盘钱包时优先提醒） |
+| `/backfill [块数\|合约 块数] [notify]` | 按需回溯历史区块（默认静默入库不刷屏，单次上限 10,000 块） |
 | `/add <合约地址>` | 添加监控代币（自动校验合约并读取 `name`/`symbol`/`decimals`，实时热更新 WS 订阅） |
 | `/remove <合约地址>` | 停止监控指定代币（保留历史记录，实时热更新 WS 订阅） |
 | `/list` | 查看所有监控代币（含启用/停用状态） |
@@ -117,7 +125,9 @@
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
 | `PORT` | `8080` | Web 控制台与健康检查 HTTP 端口（Railway 会自动注入） |
-| `WEB_ADMIN_TOKEN` | 空（只读） | 网页控制台控制密码；设置后可在网页上暂停/恢复通知、改阈值、增删代币与发送测试提醒；不设置时网页仅允许查看 |
+| `WEB_ADMIN_TOKEN` | 空（只读） | 网页控制台控制密码；设置后可在网页上暂停/恢复通知、改大额/最低阈值、切换类型过滤、管理地址簿、回溯历史区块、增删代币、重发/清空死信与发送测试提醒；不设置时网页仅允许查看 |
+| `WHALE_CHAT_ID` | 空 | 可选大额/重点钱包专属推送群或频道 ID；配置后触发大额或重点盯盘异动时会自动双通道推送 |
+| `DAILY_REPORT_HOURS` | 空（关闭） | 可选定时 24h 资金简报北京时间整点（如 `09,21`），也可通过 `/report` 或网页控制台随时修改 |
 | `WHALE_THRESHOLD_USD` | `10000` | 大额转账 USD 预警阈值（`0` 表示关闭） |
 | `WHALE_THRESHOLD_AMOUNT` | 空 | 大额转账代币数量阈值（在无价格行情时也能触发大额标识） |
 | `IGNORE_ZERO_VALUE_TRANSFERS` | `true` | 忽略数量为 `0` 的空转 Transfer 日志 |
@@ -142,12 +152,13 @@
 
 本项目使用 `sqlx::migrate!` 将版本化 SQL 迁移脚本编译内嵌至二进制中，**每次启动时自动且幂等地执行迁移**，无需人工登录数据库手动建表：
 
-- **PostgreSQL（推荐用于 Railway 生产环境）**：`migrations/postgres/0001_init.sql`
-- **SQLite（适合本地开发或搭配 Railway Persistent Volume）**：`migrations/sqlite/0001_init.sql`（自动启用 `WAL` 模式、`busy_timeout=5000ms` 和外键约束）
+- **PostgreSQL（推荐用于 Railway 生产环境）**：`migrations/postgres/0001_init.sql`、`migrations/postgres/0002_address_rules.sql`
+- **SQLite（适合本地开发或搭配 Railway Persistent Volume）**：`migrations/sqlite/0001_init.sql`、`migrations/sqlite/0002_address_rules.sql`（自动启用 `WAL` 模式、`busy_timeout=5000ms` 和外键约束）
 
 核心数据表：
-- `system_state`：持久化已处理区块高度（`last_processed_block`）、暂停状态、全局最低提醒阈值、Telegram `update_offset`。
+- `system_state`：持久化已处理区块高度（`last_processed_block`）、暂停状态、全局最低阈值、大额阈值、推送交易类型过滤、定时简报整点、Telegram `update_offset`。
 - `monitored_tokens`：持久化监控代币列表、名称、Symbol、Decimals、启用状态及单代币阈值。
+- `address_rules`：持久化地址簿备注标签、重点盯盘钱包（Watchlist）与屏蔽地址（Ignore List）。
 - `recent_blocks`：保存最近约 2,000 个规范链区块哈希用于重组检测（自动定期裁剪）。
 - `transfer_events`：持久化所有已监控事件，`UNIQUE(tx_hash, log_index)` 保障去重。
 - `notification_queue`：持久化待发送消息队列（含优先级、重试计数、租约到期时间、`telegram_message_id` 及死信状态）。

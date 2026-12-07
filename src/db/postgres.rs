@@ -742,3 +742,99 @@ pub async fn get_stats_summary(pool: &PgPool, today_start_utc: i64) -> Result<St
 
     Ok(summary)
 }
+
+pub async fn upsert_address_rule(pool: &PgPool, rule: &crate::types::AddressRule) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO address_rules (address, checksum_address, label, is_watched, is_ignored, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (address) DO UPDATE SET
+            checksum_address = EXCLUDED.checksum_address,
+            label = EXCLUDED.label,
+            is_watched = EXCLUDED.is_watched,
+            is_ignored = EXCLUDED.is_ignored,
+            updated_at = EXCLUDED.updated_at
+        "#,
+    )
+    .bind(&rule.address)
+    .bind(&rule.checksum_address)
+    .bind(&rule.label)
+    .bind(rule.is_watched)
+    .bind(rule.is_ignored)
+    .bind(rule.updated_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_address_rule(pool: &PgPool, address_lower: &str) -> Result<bool> {
+    let res = sqlx::query("DELETE FROM address_rules WHERE address = $1")
+        .bind(address_lower)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+fn map_address_rule_row(row: &sqlx::postgres::PgRow) -> crate::types::AddressRule {
+    crate::types::AddressRule {
+        address: row.get("address"),
+        checksum_address: row.get("checksum_address"),
+        label: row.get("label"),
+        is_watched: row.get("is_watched"),
+        is_ignored: row.get("is_ignored"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+pub async fn list_address_rules(pool: &PgPool) -> Result<Vec<crate::types::AddressRule>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT address, checksum_address, label, is_watched, is_ignored, updated_at
+        FROM address_rules
+        ORDER BY is_watched DESC, is_ignored DESC, updated_at DESC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(map_address_rule_row).collect())
+}
+
+pub async fn get_address_rule(
+    pool: &PgPool,
+    address_lower: &str,
+) -> Result<Option<crate::types::AddressRule>> {
+    let row = sqlx::query(
+        "SELECT address, checksum_address, label, is_watched, is_ignored, updated_at FROM address_rules WHERE address = $1",
+    )
+    .bind(address_lower)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.as_ref().map(map_address_rule_row))
+}
+
+pub async fn get_transfers_since(
+    pool: &PgPool,
+    since_utc_secs: i64,
+    limit: i64,
+) -> Result<Vec<TransferEventRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT * FROM transfer_events
+        WHERE reorged = FALSE AND block_timestamp >= $1
+        ORDER BY block_timestamp DESC, id DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(since_utc_secs)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(map_transfer_row).collect())
+}
+
+pub async fn clear_dead_letter_notifications(pool: &PgPool) -> Result<u64> {
+    let res = sqlx::query("DELETE FROM notification_queue WHERE status = 'dead_letter'")
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}

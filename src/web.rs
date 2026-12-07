@@ -1,15 +1,21 @@
 use crate::health::{run_active_check, HealthState};
 use crate::math::{format_usd, normalize_decimal_string};
+use crate::monitor::MAX_MANUAL_BACKFILL_BLOCKS;
 use crate::telegram::formatter::{
     beijing_today_start_utc, format_beijing_time, format_test_preview_alert,
 };
 use crate::telegram::TelegramSendOutcome;
-use crate::types::{address_key, parse_address, TransferType, BSC_CHAIN_ID};
+use crate::types::{
+    address_checksum, address_key, format_daily_report_hours, format_notify_types_csv,
+    parse_address, parse_daily_report_hours, parse_notify_types, AddressRule, PeriodSummary,
+    TransferType, ALL_TRANSFER_TYPES, BSC_CHAIN_ID,
+};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use chrono::Utc;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -29,12 +35,23 @@ pub fn build_web_routes() -> Router<HealthState> {
         .route("/api/overview", get(api_overview))
         .route("/api/tokens", get(api_tokens))
         .route("/api/transfers", get(api_transfers))
+        .route("/api/summary", get(api_summary))
+        .route("/api/addresses", get(api_addresses))
         .route("/api/check", get(api_check))
         .route("/api/queue/failed", get(api_queue_failed))
         .route("/api/auth/verify", post(api_auth_verify))
         .route("/api/control/pause", post(api_control_pause))
         .route("/api/control/resume", post(api_control_resume))
         .route("/api/control/min", post(api_control_min))
+        .route("/api/control/whale", post(api_control_whale))
+        .route("/api/control/types", post(api_control_types))
+        .route("/api/control/report", post(api_control_report))
+        .route("/api/control/addresses", post(api_control_upsert_address))
+        .route(
+            "/api/control/addresses/{address}",
+            delete(api_control_delete_address),
+        )
+        .route("/api/control/backfill", post(api_control_backfill))
         .route("/api/control/tokens", post(api_control_add_token))
         .route(
             "/api/control/tokens/{address}",
@@ -42,6 +59,7 @@ pub fn build_web_routes() -> Router<HealthState> {
         )
         .route("/api/control/test", post(api_control_send_test))
         .route("/api/control/queue/retry", post(api_control_retry_dead))
+        .route("/api/control/queue/dead", delete(api_control_clear_dead))
 }
 
 async fn serve_index() -> Html<&'static str> {
@@ -166,11 +184,31 @@ async fn api_overview(State(st): State<HealthState>) -> Json<Value> {
         })
         .collect();
 
+    let enabled_types_set = st.monitor_state.notify_types();
+    let notify_types: Vec<&'static str> = ALL_TRANSFER_TYPES
+        .iter()
+        .filter(|t| enabled_types_set.contains(t.as_str()))
+        .map(|t| t.as_str())
+        .collect();
+    let rules = st.monitor_state.all_address_rules();
+    let watched_count = rules.iter().filter(|r| r.is_watched).count();
+    let ignored_count = rules.iter().filter(|r| r.is_ignored).count();
+
     Json(json!({
         "chain_id": BSC_CHAIN_ID,
         "uptime_secs": st.started_at.elapsed().as_secs(),
         "paused": st.monitor_state.is_paused(),
         "min_transfer_amount": st.monitor_state.min_transfer_amount(),
+        "whale_threshold_usd": st.monitor_state.whale_threshold_usd().map(|d| d.normalize().to_string()),
+        "whale_threshold_amount": st.monitor_state.whale_threshold_amount(),
+        "notify_types": notify_types,
+        "daily_report_hours": st.monitor_state.daily_report_hours(),
+        "whale_chat_configured": st.cfg.whale_chat_id.is_some(),
+        "address_rule_counts": {
+            "total": rules.len(),
+            "watched": watched_count,
+            "ignored": ignored_count,
+        },
         "auth_configured": st.cfg.web_admin_token.is_some(),
         "db_ok": db_ok,
         "db_backend": st.db.backend_name(),
@@ -283,6 +321,9 @@ struct TransferView {
     token_symbol: String,
     from_address: String,
     to_address: String,
+    from_label: Option<String>,
+    to_label: Option<String>,
+    is_watched: bool,
     amount_formatted: String,
     usd_formatted: Option<String>,
     transfer_type: String,
@@ -317,6 +358,14 @@ async fn api_transfers(
                 .as_deref()
                 .and_then(|s| Decimal::from_str(s).ok())
                 .map(format_usd);
+            let from_rule = parse_address(&r.from_address)
+                .ok()
+                .and_then(|a| st.monitor_state.get_address_rule(&a));
+            let to_rule = parse_address(&r.to_address)
+                .ok()
+                .and_then(|a| st.monitor_state.get_address_rule(&a));
+            let is_watched = from_rule.as_ref().is_some_and(|x| x.is_watched)
+                || to_rule.as_ref().is_some_and(|x| x.is_watched);
             TransferView {
                 id: r.id,
                 tx_hash: r.tx_hash,
@@ -328,6 +377,9 @@ async fn api_transfers(
                 token_symbol: r.token_symbol,
                 from_address: r.from_address,
                 to_address: r.to_address,
+                from_label: from_rule.and_then(|x| x.label),
+                to_label: to_rule.and_then(|x| x.label),
+                is_watched,
                 amount_formatted: r.amount_formatted,
                 usd_formatted,
                 transfer_type: r.transfer_type,
@@ -657,4 +709,355 @@ async fn api_control_retry_dead(
         "Re-queued dead-letter notifications via Web Console"
     );
     Ok(Json(json!({ "ok": true, "retried": count })))
+}
+
+async fn api_control_clear_dead(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    let deleted = st.db.clear_dead_letter_notifications().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("清空死信队列失败: {e}") })),
+        )
+    })?;
+    info!(deleted, "Cleared dead-letter notifications via Web Console");
+    Ok(Json(json!({ "ok": true, "deleted": deleted })))
+}
+
+#[derive(Deserialize)]
+struct SummaryQuery {
+    hours: Option<u32>,
+}
+
+async fn api_summary(
+    State(st): State<HealthState>,
+    Query(q): Query<SummaryQuery>,
+) -> Result<Json<PeriodSummary>, (StatusCode, Json<Value>)> {
+    let hours = q.hours.unwrap_or(24).clamp(1, 168);
+    let labels = st.monitor_state.label_map_lowercase();
+    let summary = st
+        .db
+        .get_period_summary(hours, &labels)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("计算资金汇总失败: {e}") })),
+            )
+        })?;
+    Ok(Json(summary))
+}
+
+async fn api_addresses(State(st): State<HealthState>) -> Json<Vec<AddressRule>> {
+    Json(st.monitor_state.all_address_rules())
+}
+
+#[derive(Deserialize)]
+struct UpsertAddressBody {
+    address: String,
+    label: Option<String>,
+    #[serde(default)]
+    is_watched: bool,
+    #[serde(default)]
+    is_ignored: bool,
+}
+
+async fn api_control_upsert_address(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertAddressBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    let addr = parse_address(&body.address).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "无效的 BSC 地址，请输入完整 0x 开头的 42 位地址" })),
+        )
+    })?;
+    let clean_label = body
+        .label
+        .map(|s| s.trim().chars().take(48).collect::<String>())
+        .filter(|s| !s.is_empty());
+    let is_watched = body.is_watched;
+    // Watched takes precedence over ignored so a rule cannot be both simultaneously
+    let is_ignored = !is_watched && body.is_ignored;
+    let key = address_key(addr);
+
+    if clean_label.is_none() && !is_watched && !is_ignored {
+        st.db.delete_address_rule(&key).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("删除地址规则失败: {e}") })),
+            )
+        })?;
+        st.monitor_state.remove_address_rule(&addr);
+        return Ok(Json(json!({ "ok": true, "deleted": true, "address": key })));
+    }
+
+    let rule = AddressRule {
+        address: key,
+        checksum_address: address_checksum(addr),
+        label: clean_label,
+        is_watched,
+        is_ignored,
+        updated_at: Utc::now().timestamp(),
+    };
+    st.db.upsert_address_rule(&rule).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("保存地址规则失败: {e}") })),
+        )
+    })?;
+    st.monitor_state.upsert_address_rule(rule.clone());
+    info!(
+        address = %rule.checksum_address,
+        watched = rule.is_watched,
+        ignored = rule.is_ignored,
+        "Upserted address rule via Web Console"
+    );
+    Ok(Json(json!({ "ok": true, "rule": rule })))
+}
+
+async fn api_control_delete_address(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+    Path(raw_addr): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    let addr = parse_address(&raw_addr).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "无效的 BSC 地址" })),
+        )
+    })?;
+    let key = address_key(addr);
+    let deleted = st.db.delete_address_rule(&key).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("删除地址规则失败: {e}") })),
+        )
+    })?;
+    st.monitor_state.remove_address_rule(&addr);
+    info!(address = %key, deleted, "Deleted address rule via Web Console");
+    Ok(Json(json!({ "ok": true, "deleted": deleted })))
+}
+
+#[derive(Deserialize)]
+struct SetWhaleBody {
+    usd: Option<String>,
+    amount: Option<String>,
+}
+
+async fn api_control_whale(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+    Json(body): Json<SetWhaleBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    if body.usd.is_none() && body.amount.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "请提供 usd 或 amount 参数" })),
+        ));
+    }
+
+    if let Some(raw_usd) = body.usd {
+        let trimmed = raw_usd.trim().trim_start_matches('$');
+        let new_usd = if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off")
+        {
+            None
+        } else {
+            let d = Decimal::from_str(trimmed).map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "大额 USD 阈值格式无效" })),
+                )
+            })?;
+            if d.is_sign_negative() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "大额 USD 阈值不能为负数" })),
+                ));
+            }
+            if d == Decimal::ZERO {
+                None
+            } else {
+                Some(d)
+            }
+        };
+        st.db.set_whale_threshold_usd(new_usd).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("保存大额 USD 阈值失败: {e}") })),
+            )
+        })?;
+        st.monitor_state.set_whale_threshold_usd(new_usd);
+    }
+
+    if let Some(raw_amt) = body.amount {
+        let trimmed = raw_amt.trim();
+        let new_amt = if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off")
+        {
+            None
+        } else {
+            let norm = normalize_decimal_string(trimmed).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("大额数量阈值格式无效: {e}") })),
+                )
+            })?;
+            if norm == "0" {
+                None
+            } else {
+                Some(norm)
+            }
+        };
+        st.db
+            .set_whale_threshold_amount(new_amt.as_deref())
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("保存大额数量阈值失败: {e}") })),
+                )
+            })?;
+        st.monitor_state.set_whale_threshold_amount(new_amt);
+    }
+
+    info!("Updated whale thresholds via Web Console");
+    Ok(Json(json!({
+        "ok": true,
+        "whale_threshold_usd": st.monitor_state.whale_threshold_usd().map(|d| d.normalize().to_string()),
+        "whale_threshold_amount": st.monitor_state.whale_threshold_amount(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct SetTypesBody {
+    types: Vec<String>,
+}
+
+async fn api_control_types(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+    Json(body): Json<SetTypesBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    if body.types.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "至少需要保留一种推送交易类型" })),
+        ));
+    }
+    let joined = body.types.join(",");
+    let parsed = parse_notify_types(&joined).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?;
+    let csv = format_notify_types_csv(&parsed);
+    st.db.set_notify_types(&csv).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("保存交易类型过滤失败: {e}") })),
+        )
+    })?;
+    st.monitor_state.set_notify_types(parsed.clone());
+    let ordered: Vec<&'static str> = ALL_TRANSFER_TYPES
+        .iter()
+        .filter(|t| parsed.contains(t.as_str()))
+        .map(|t| t.as_str())
+        .collect();
+    info!(types = %csv, "Updated notify_types via Web Console");
+    Ok(Json(json!({ "ok": true, "notify_types": ordered })))
+}
+
+#[derive(Deserialize)]
+struct SetReportBody {
+    hours: String,
+}
+
+async fn api_control_report(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+    Json(body): Json<SetReportBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    let parsed = parse_daily_report_hours(&body.hours).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?;
+    let csv = format_daily_report_hours(&parsed);
+    st.db.set_daily_report_hours(&csv).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("保存定时简报计划失败: {e}") })),
+        )
+    })?;
+    st.monitor_state.set_daily_report_hours(parsed.clone());
+    info!(hours = %csv, "Updated daily_report_hours via Web Console");
+    Ok(Json(json!({ "ok": true, "daily_report_hours": parsed })))
+}
+
+#[derive(Deserialize)]
+struct BackfillBody {
+    blocks: Option<u64>,
+    token_address: Option<String>,
+    #[serde(default)]
+    notify: bool,
+}
+
+async fn api_control_backfill(
+    State(st): State<HealthState>,
+    headers: HeaderMap,
+    Json(body): Json<BackfillBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref())?;
+    let blocks = body.blocks.unwrap_or(500);
+    if blocks == 0 || blocks > MAX_MANUAL_BACKFILL_BLOCKS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("回溯区块数必须在 1 ~ {MAX_MANUAL_BACKFILL_BLOCKS} 之间")
+            })),
+        ));
+    }
+
+    let mut targets = Vec::new();
+    if let Some(raw_addr) = body.token_address.filter(|s| !s.trim().is_empty()) {
+        let addr = parse_address(&raw_addr).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "无效的代币合约地址" })),
+            )
+        })?;
+        if st.monitor_state.get_token(&addr).is_none() {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "该代币当前未启用监控" })),
+            ));
+        }
+        targets.push(addr);
+    }
+
+    let report = st
+        .processor
+        .backfill_blocks(&targets, blocks, body.notify)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("历史回溯失败: {e}") })),
+            )
+        })?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
+    })))
 }

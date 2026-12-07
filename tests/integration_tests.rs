@@ -6,8 +6,9 @@ use bsc_token_monitor::enrich::price::PriceService;
 use bsc_token_monitor::enrich::EnrichmentService;
 use bsc_token_monitor::health::{build_health_router, HealthState};
 use bsc_token_monitor::math::parse_decimal_to_u256;
+use bsc_token_monitor::monitor::digest::DigestScheduler;
 use bsc_token_monitor::monitor::reconciler::BlockReconciler;
-use bsc_token_monitor::monitor::{EventProcessor, MonitorState};
+use bsc_token_monitor::monitor::{EventProcessor, MonitorRuntimeConfig, MonitorState};
 use bsc_token_monitor::rpc::http::HttpRpcPool;
 use bsc_token_monitor::rpc::ws::WsSubscriber;
 use bsc_token_monitor::rpc::RpcRuntimeState;
@@ -15,7 +16,7 @@ use bsc_token_monitor::telegram::commands::CommandHandler;
 use bsc_token_monitor::telegram::dispatcher::NotificationDispatcher;
 use bsc_token_monitor::telegram::{TelegramClient, TgCallbackQuery, TgChat, TgMessage, TgUser};
 use bsc_token_monitor::types::{
-    address_checksum, address_key, EventSource, MonitoredToken, ParsedTransferLog,
+    address_checksum, address_key, AddressRule, EventSource, MonitoredToken, ParsedTransferLog,
     RecentBlockRecord, TRANSFER_EVENT_TOPIC,
 };
 use chrono::Utc;
@@ -94,6 +95,8 @@ fn test_config(
         retry_on_ambiguous_send: true,
         known_dex_pools: HashSet::new(),
         web_admin_token: Some("secret_web_pass".to_string()),
+        whale_chat_id: None,
+        daily_report_hours: Vec::new(),
     })
 }
 
@@ -804,6 +807,7 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
                     "eth_chainId" => json!("0x38"),
                     "eth_blockNumber" => json!("0x837f200"),
                     "eth_getCode" => json!("0x6080604052"),
+                    "eth_getLogs" => json!([]),
                     "eth_call" => {
                         let data = item["params"][0]["data"].as_str().unwrap_or("");
                         match data {
@@ -846,6 +850,18 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     let price_service = PriceService::new(dex_server.uri(), 60, HashSet::new());
     let enrichment = EnrichmentService::new(Arc::clone(&http_pool), price_service, 400);
     let tg = TelegramClient::new(tg_server.uri(), "test_token".to_string()).unwrap();
+    let wake_dispatcher = Arc::new(Notify::new());
+    let reconcile_notify = Arc::new(Notify::new());
+    let processor = EventProcessor::new(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&http_pool),
+        Arc::clone(&enrichment),
+        Arc::clone(&monitor_state),
+        Arc::clone(&rpc_state),
+        Arc::clone(&wake_dispatcher),
+        Arc::clone(&reconcile_notify),
+    );
 
     // Verify native Telegram webhook clear, command menu & Menu button registration succeed
     tg.delete_webhook().await.unwrap();
@@ -859,6 +875,7 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         Arc::clone(&tg),
         Arc::clone(&http_pool),
         Arc::clone(&enrichment),
+        Arc::clone(&processor),
         Arc::clone(&monitor_state),
         Arc::clone(&rpc_state),
         Instant::now(),
@@ -951,6 +968,64 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     cmd.handle_message(mk_msg(42, "/min 0")).await;
     assert_eq!(monitor_state.min_transfer_amount(), "0");
 
+    // Hot config commands: /whale, /types, /report, /label, /watch, /ignore, /summary, /backfill
+    cmd.handle_message(mk_msg(42, "/whale 2500")).await;
+    assert_eq!(
+        monitor_state.whale_threshold_usd(),
+        Some(Decimal::from(2500u64))
+    );
+    cmd.handle_message(mk_msg(42, "/whale amount 50000")).await;
+    assert_eq!(
+        monitor_state.whale_threshold_amount().as_deref(),
+        Some("50000")
+    );
+    cmd.handle_message(mk_msg(42, "/types buy,sell")).await;
+    assert!(monitor_state.notify_types().contains("buy"));
+    assert!(!monitor_state.notify_types().contains("transfer"));
+    cmd.handle_message(mk_msg(42, "/types all")).await;
+    assert_eq!(monitor_state.notify_types().len(), 6);
+
+    cmd.handle_message(mk_msg(42, "/report 09,21")).await;
+    assert_eq!(monitor_state.daily_report_hours(), vec![9, 21]);
+    cmd.handle_message(mk_msg(42, "/report off")).await;
+    assert!(monitor_state.daily_report_hours().is_empty());
+
+    cmd.handle_message(mk_msg(42, &format!("/label {USER_FROM:#x} 币安热钱包")))
+        .await;
+    assert_eq!(
+        monitor_state
+            .get_address_rule(&USER_FROM)
+            .and_then(|r| r.label)
+            .as_deref(),
+        Some("币安热钱包")
+    );
+    cmd.handle_message(mk_msg(42, &format!("/watch {USER_FROM:#x}")))
+        .await;
+    assert!(
+        monitor_state
+            .get_address_rule(&USER_FROM)
+            .unwrap()
+            .is_watched
+    );
+    cmd.handle_message(mk_msg(42, "/labels")).await;
+    assert!(last_text(&replies).contains("币安热钱包"));
+    cmd.handle_message(mk_msg(42, &format!("/unwatch {USER_FROM:#x}")))
+        .await;
+    cmd.handle_message(mk_msg(42, &format!("/ignore {USER_TO:#x} 刷量机器")))
+        .await;
+    assert!(monitor_state.get_address_rule(&USER_TO).unwrap().is_ignored);
+    cmd.handle_message(mk_msg(42, &format!("/unignore {USER_TO:#x}")))
+        .await;
+    cmd.handle_message(mk_msg(42, &format!("/unlabel {USER_FROM:#x}")))
+        .await;
+    assert!(monitor_state.get_address_rule(&USER_FROM).is_none());
+
+    cmd.handle_message(mk_msg(42, "/summary 24h")).await;
+    assert!(last_text(&replies).contains("资金汇总"));
+
+    cmd.handle_message(mk_msg(42, "/backfill 20")).await;
+    assert!(last_text(&replies).contains("历史区块回溯完成"));
+
     cmd.handle_message(mk_msg(42, &format!("/add {TOKEN2_ADDR:#x}")))
         .await;
     assert_eq!(tokens_rx.borrow().len(), 2);
@@ -992,10 +1067,11 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         db: db.clone(),
         http_pool,
         enrichment,
+        processor,
         rpc_state,
         monitor_state: Arc::clone(&monitor_state),
         tg,
-        wake_dispatcher: Arc::new(Notify::new()),
+        wake_dispatcher,
         started_at: Instant::now(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1057,6 +1133,17 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .unwrap();
     assert_eq!(ov["chain_id"], 56);
     assert_eq!(ov["auth_configured"], true);
+    assert!(ov["notify_types"].is_array());
+
+    let sum_resp: Value = client
+        .get(format!("{base}/api/summary?hours=24"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sum_resp["hours"], 24);
 
     let toks: Value = client
         .get(format!("{base}/api/tokens"))
@@ -1130,6 +1217,80 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     assert_eq!(web_min.status(), 200);
     assert_eq!(monitor_state.min_transfer_amount(), "2500.5");
 
+    // Whale threshold, notify types, report hours, address rules & manual backfill via Web API
+    let web_whale = client
+        .post(format!("{base}/api/control/whale"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "usd": "8888", "amount": "12345" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_whale.status(), 200);
+    assert_eq!(
+        monitor_state.whale_threshold_usd(),
+        Some(Decimal::from(8888u64))
+    );
+
+    let web_types = client
+        .post(format!("{base}/api/control/types"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "types": ["buy", "sell"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_types.status(), 200);
+    assert_eq!(monitor_state.notify_types().len(), 2);
+
+    let web_report = client
+        .post(format!("{base}/api/control/report"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "hours": "08,20" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_report.status(), 200);
+    assert_eq!(monitor_state.daily_report_hours(), vec![8, 20]);
+
+    let web_addr_up = client
+        .post(format!("{base}/api/control/addresses"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({
+            "address": format!("{USER_FROM:#x}"),
+            "label": "庄家主钱包",
+            "is_watched": true,
+            "is_ignored": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_addr_up.status(), 200);
+    let addrs_list: Value = client
+        .get(format!("{base}/api/addresses"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(addrs_list.as_array().unwrap().len(), 2); // USER_TO still has label from /ignore test + USER_FROM
+
+    let web_addr_del = client
+        .delete(format!("{base}/api/control/addresses/{USER_FROM:#x}"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_addr_del.status(), 200);
+
+    let web_bf = client
+        .post(format!("{base}/api/control/backfill"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "blocks": 30, "notify": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_bf.status(), 200);
+
     let web_add = client
         .post(format!("{base}/api/control/tokens"))
         .header("X-Admin-Token", "secret_web_pass")
@@ -1157,7 +1318,7 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         .unwrap();
     assert_eq!(web_test.status(), 200);
 
-    // 6. Verify dead-letter viewer and 1-click retry
+    // 6. Verify dead-letter viewer, 1-click retry, AND clear dead letters
     db.enqueue_notification("dead_key_1", "-100999", "dead msg", 0)
         .await
         .unwrap();
@@ -1196,6 +1357,27 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
     assert_eq!(retry_res["retried"], 1);
     assert_eq!(db.get_queue_counts().await.unwrap().dead_letter, 0);
     assert_eq!(db.get_queue_counts().await.unwrap().pending, 1);
+
+    // Mark dead again and verify DELETE /api/control/queue/dead removes it
+    let claimed2 = db
+        .claim_next_notification(Utc::now().timestamp() + 10, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    db.mark_notification_dead_letter(claimed2.id, "HTTP 400: permanently invalid")
+        .await
+        .unwrap();
+    let clear_res: Value = client
+        .delete(format!("{base}/api/control/queue/dead"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clear_res["deleted"], 1);
+    assert_eq!(db.get_queue_counts().await.unwrap().dead_letter, 0);
 
     srv.abort();
 }
@@ -1400,4 +1582,282 @@ async fn test_ws_removed_true_reorg_signal_and_alert_cooldown() {
     am.report_recovered(AlertKind::SyncLag, "lag 0").await;
     am.report_recovered(AlertKind::SyncLag, "lag 0").await;
     assert_eq!(db.get_queue_counts().await.unwrap().pending, 4);
+}
+
+#[tokio::test]
+async fn test_address_rules_whale_routing_type_filter_summary_and_digest() {
+    let watched_addr = address!("3333333333333333333333333333333333333333");
+    let ignored_addr = address!("4444444444444444444444444444444444444444");
+    let normal_addr = address!("5555555555555555555555555555555555555555");
+
+    let rpc_server = MockServer::start().await;
+    let dex_server = MockServer::start().await;
+    let tg_server = MockServer::start().await;
+
+    // Mock DexScreener returning $2.00 price
+    Mock::given(method("GET"))
+        .and(path(format!("/latest/dex/tokens/{TOKEN_ADDR:#x}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "pairs": [{
+                "chainId": "bsc",
+                "pairAddress": "0x9999999999999999999999999999999999999999",
+                "priceUsd": "2.00",
+                "liquidity": { "usd": 100000.0 }
+            }]
+        })))
+        .mount(&dex_server)
+        .await;
+
+    let now_ts = Utc::now().timestamp();
+    // Mock RPC returning block number, EOA code ("0x"), balances, and 1 historical log for backfill
+    Mock::given(method("POST"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let method_name = body["method"].as_str().unwrap_or("");
+            let id = body["id"].clone();
+            let result = match method_name {
+                "eth_blockNumber" => json!("0x3e8"), // 1000
+                "eth_getCode" => json!("0x"),
+                "eth_call" => json!(encode_u256_hex(parse_decimal_to_u256("100", 18).unwrap())),
+                "eth_getTransactionReceipt" => json!({
+                    "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+                    "from": format!("{watched_addr:#x}"),
+                    "to": format!("{TOKEN_ADDR:#x}"),
+                    "status": "0x1",
+                    "logs": []
+                }),
+                "eth_getLogs" => {
+                    let from_hex = body["params"][0]["fromBlock"].as_str().unwrap_or("0x0");
+                    let to_hex = body["params"][0]["toBlock"].as_str().unwrap_or("0x0");
+                    let from_n =
+                        u64::from_str_radix(from_hex.trim_start_matches("0x"), 16).unwrap_or(0);
+                    let to_n =
+                        u64::from_str_radix(to_hex.trim_start_matches("0x"), 16).unwrap_or(0);
+                    if (from_n..=to_n).contains(&0x3e0) {
+                        json!([{
+                            "address": format!("{TOKEN_ADDR:#x}"),
+                            "topics": [
+                                format!("{TRANSFER_EVENT_TOPIC:#x}"),
+                                padded_topic(normal_addr),
+                                padded_topic(USER_TO)
+                            ],
+                            "data": encode_u256_hex(parse_decimal_to_u256("2000", 18).unwrap()),
+                            "blockNumber": "0x3e0",
+                            "transactionHash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+                            "logIndex": "0x1",
+                            "blockHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+                            "blockTimestamp": format!("0x{:x}", now_ts),
+                            "removed": false
+                        }])
+                    } else {
+                        json!([])
+                    }
+                }
+                _ => Value::Null,
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }))
+        })
+        .mount(&rpc_server)
+        .await;
+
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let tok = test_token(TOKEN_ADDR, "PREDICT", "Predict", 18);
+    db.upsert_token(&tok).await.unwrap();
+
+    // Configure dedicated WHALE_CHAT_ID distinct from primary TELEGRAM_CHAT_ID
+    let mut cfg_val = (*test_config(
+        vec![rpc_server.uri()],
+        vec![],
+        tg_server.uri(),
+        dex_server.uri(),
+        "sqlite::memory:".to_string(),
+    ))
+    .clone();
+    cfg_val.whale_chat_id = Some("-100888".to_string());
+    let cfg = Arc::new(cfg_val);
+
+    let http_pool = HttpRpcPool::new(cfg.bsc_http_rpc_urls.clone()).unwrap();
+    let rpc_state = Arc::new(RpcRuntimeState::new(false));
+    let rules = vec![
+        AddressRule {
+            address: address_key(watched_addr),
+            checksum_address: address_checksum(watched_addr),
+            label: Some("巨鲸主号".to_string()),
+            is_watched: true,
+            is_ignored: false,
+            updated_at: now_ts,
+        },
+        AddressRule {
+            address: address_key(ignored_addr),
+            checksum_address: address_checksum(ignored_addr),
+            label: Some("噪声机器人".to_string()),
+            is_watched: false,
+            is_ignored: true,
+            updated_at: now_ts,
+        },
+    ];
+    for r in &rules {
+        db.upsert_address_rule(r).await.unwrap();
+    }
+
+    // Set min_transfer_amount = 1000 AND restrict notify_types to ONLY ["buy", "sell"]
+    let runtime = MonitorRuntimeConfig {
+        paused: false,
+        min_transfer_amount: "1000".to_string(),
+        whale_threshold_usd: Some(Decimal::from(1000u64)),
+        whale_threshold_amount: None,
+        notify_types: HashSet::from(["buy".to_string(), "sell".to_string()]),
+        daily_report_hours: vec![9, 21],
+    };
+    let (monitor_state, _rx) = MonitorState::with_config(vec![tok], rules, runtime);
+
+    let price_service = PriceService::new(dex_server.uri(), 60, HashSet::new());
+    let enrichment = EnrichmentService::new(Arc::clone(&http_pool), price_service, 600);
+    let wake_disp = Arc::new(Notify::new());
+    let reconcile_notify = Arc::new(Notify::new());
+    let processor = EventProcessor::new(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&http_pool),
+        enrichment,
+        Arc::clone(&monitor_state),
+        Arc::clone(&rpc_state),
+        Arc::clone(&wake_disp),
+        reconcile_notify,
+    );
+
+    // 1. Small transfer (10 PREDICT < min 1000, type=transfer excluded from notify_types) involving
+    //    WATCHED wallet -> MUST bypass min & type filter, render label + watched banner,
+    //    AND enqueue to BOTH primary chat (-100999) and WHALE_CHAT_ID (-100888)!
+    assert!(
+        processor
+            .process_log(ParsedTransferLog {
+                token_address: TOKEN_ADDR,
+                from: watched_addr,
+                to: normal_addr,
+                amount: parse_decimal_to_u256("10", 18).unwrap(),
+                tx_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
+                    .parse()
+                    .unwrap(),
+                log_index: 0,
+                block_number: 995,
+                block_hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .parse()
+                    .unwrap(),
+                block_timestamp: Some(now_ts as u64),
+                removed: false,
+                detected_at_ms: now_ts * 1000 + 120,
+                source: EventSource::Ws,
+            })
+            .await
+    );
+    assert_eq!(db.get_queue_counts().await.unwrap().pending, 2);
+
+    // Inspect both queued notifications (whale channel has priority 8, primary has priority 5)
+    let n1 = db
+        .claim_next_notification(now_ts + 10, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    let n2 = db
+        .claim_next_notification(now_ts + 10, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n1.chat_id, "-100888");
+    assert_eq!(n2.chat_id, "-100999");
+    assert!(n1.message_html.contains("重点钱包异动"));
+    assert!(n1.message_html.contains("[巨鲸主号]"));
+
+    // 2. Large transfer from IGNORED address to normal address -> MUST be recorded but NOT notified!
+    assert!(
+        processor
+            .process_log(ParsedTransferLog {
+                token_address: TOKEN_ADDR,
+                from: ignored_addr,
+                to: normal_addr,
+                amount: parse_decimal_to_u256("5000", 18).unwrap(),
+                tx_hash: "0x2222222222222222222222222222222222222222222222222222222222222222"
+                    .parse()
+                    .unwrap(),
+                log_index: 0,
+                block_number: 996,
+                block_hash: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    .parse()
+                    .unwrap(),
+                block_timestamp: Some(now_ts as u64),
+                removed: false,
+                detected_at_ms: now_ts * 1000 + 100,
+                source: EventSource::Ws,
+            })
+            .await
+    );
+    assert_eq!(db.get_queue_counts().await.unwrap().pending, 0);
+
+    // 3. Normal transfer (not watched, above min, type=transfer) filtered by notify_types=["buy","sell"]
+    assert!(
+        processor
+            .process_log(ParsedTransferLog {
+                token_address: TOKEN_ADDR,
+                from: normal_addr,
+                to: USER_TO,
+                amount: parse_decimal_to_u256("3000", 18).unwrap(),
+                tx_hash: "0x3333333333333333333333333333333333333333333333333333333333333333"
+                    .parse()
+                    .unwrap(),
+                log_index: 0,
+                block_number: 997,
+                block_hash: "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                    .parse()
+                    .unwrap(),
+                block_timestamp: Some(now_ts as u64),
+                removed: false,
+                detected_at_ms: now_ts * 1000 + 100,
+                source: EventSource::Ws,
+            })
+            .await
+    );
+    assert_eq!(db.get_queue_counts().await.unwrap().pending, 0);
+
+    // 4. Silent manual historical backfill (notify = false) inserts 1 event without flooding queue
+    let bf = processor
+        .backfill_blocks(&[TOKEN_ADDR], 50, false)
+        .await
+        .unwrap();
+    assert_eq!(bf.scanned_logs, 1);
+    assert_eq!(bf.inserted_events, 1);
+    assert_eq!(db.get_queue_counts().await.unwrap().pending, 0);
+
+    // 5. Verify exact 24h period summary & labeled Top 5 senders
+    let labels = monitor_state.label_map_lowercase();
+    let summary = db.get_period_summary(24, &labels).await.unwrap();
+    assert_eq!(summary.total_events, 4);
+    assert!(!summary.top_senders.is_empty());
+    assert!(summary
+        .top_senders
+        .iter()
+        .any(|s| s.label.as_deref() == Some("巨鲸主号")));
+
+    // 6. Verify scheduled DigestScheduler idempotent deduplication
+    let (_stx, srx) = watch::channel(false);
+    let digest = DigestScheduler::new(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&monitor_state),
+        wake_disp,
+        srx,
+    );
+    assert!(digest
+        .enqueue_digest_for_slot("2026-12-06", 9)
+        .await
+        .unwrap());
+    assert!(!digest
+        .enqueue_digest_for_slot("2026-12-06", 9)
+        .await
+        .unwrap());
+    assert_eq!(db.get_queue_counts().await.unwrap().pending, 1);
 }

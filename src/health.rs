@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::db::Database;
 use crate::enrich::EnrichmentService;
-use crate::monitor::MonitorState;
+use crate::monitor::{EventProcessor, MonitorState};
 use crate::rpc::http::HttpRpcPool;
 use crate::rpc::RpcRuntimeState;
 use crate::telegram::TelegramClient;
@@ -24,6 +24,7 @@ pub struct HealthState {
     pub db: Database,
     pub http_pool: Arc<HttpRpcPool>,
     pub enrichment: Arc<EnrichmentService>,
+    pub processor: Arc<EventProcessor>,
     pub rpc_state: Arc<RpcRuntimeState>,
     pub monitor_state: Arc<MonitorState>,
     pub tg: Arc<TelegramClient>,

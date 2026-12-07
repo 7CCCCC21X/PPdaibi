@@ -2,7 +2,9 @@ use crate::health::ActiveCheckReport;
 use crate::math::{format_token_amount, format_usd, insert_commas};
 use crate::rpc::http::HttpNodeStatus;
 use crate::rpc::RpcTelemetrySnapshot;
-use crate::types::{MonitoredToken, StatsSummary, TransferEventRecord, TransferType};
+use crate::types::{
+    AddressRule, MonitoredToken, PeriodSummary, StatsSummary, TransferEventRecord, TransferType,
+};
 use chrono::{DateTime, FixedOffset, Utc};
 use rust_decimal::Decimal;
 use std::str::FromStr;
@@ -79,8 +81,11 @@ pub struct TransferAlertView<'a> {
     pub amount_formatted: &'a str,
     pub usd_value: Option<Decimal>,
     pub is_whale: bool,
+    pub is_watched: bool,
     pub from_checksum: &'a str,
     pub to_checksum: &'a str,
+    pub from_label: Option<&'a str>,
+    pub to_label: Option<&'a str>,
     pub from_balance: Option<&'a str>,
     pub to_balance: Option<&'a str>,
     pub block_number: u64,
@@ -103,7 +108,10 @@ pub fn format_transfer_alert(v: &TransferAlertView<'_>) -> String {
         .map(|b| format!("{} {}", escape_html(b), sym))
         .unwrap_or_else(|| "暂不可用".to_string());
 
-    let mut msg = String::with_capacity(768);
+    let mut msg = String::with_capacity(832);
+    if v.is_watched {
+        msg.push_str("⭐ <b>【重点钱包异动】</b>\n");
+    }
     if v.is_whale {
         msg.push_str("🐋🔥 <b>【大额转账预警】</b>\n");
     }
@@ -120,12 +128,25 @@ pub fn format_transfer_alert(v: &TransferAlertView<'_>) -> String {
         msg.push_str(&format!("估值：<b>{}</b>\n", escape_html(&format_usd(usd))));
     }
 
+    let from_lbl_part = v
+        .from_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|l| format!(" 🏷️ <b>[{}]</b>", escape_html(l)))
+        .unwrap_or_default();
+    let to_lbl_part = v
+        .to_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|l| format!(" 🏷️ <b>[{}]</b>", escape_html(l)))
+        .unwrap_or_default();
+
     msg.push_str(&format!(
-        "\n📤 转出地址：\n<code>{}</code>\n\n",
+        "\n📤 转出地址：{from_lbl_part}\n<code>{}</code>\n\n",
         escape_html(v.from_checksum)
     ));
     msg.push_str(&format!(
-        "📥 接收地址：\n<code>{}</code>\n\n",
+        "📥 接收地址：{to_lbl_part}\n<code>{}</code>\n\n",
         escape_html(v.to_checksum)
     ));
 
@@ -476,21 +497,32 @@ pub fn format_token_list(tokens: &[MonitoredToken]) -> String {
 
 pub fn format_help_message() -> String {
     "🤖 <b>BSC 代币转账监控机器人指令帮助</b>\n\n\
+     <b>📊 状态与巡检</b>\n\
      /menu — 打开快捷操作菜单面板\n\
-     /check — 实时检测全链路健康状态（数据库/RPC/WS/TG API/Webhook，不发测试通知）\n\
+     /check — 实时检测全链路健康状态（不发测试消息）\n\
      /test — 全链路自检并向目标群发送一条模拟测试通知\n\
-     /start — 启动并查看机器人摘要\n\
      /status — 查看运行状态、RPC 节点、区块同步与队列\n\
-     /pause — 暂停转账提醒（链上继续同步）\n\
-     /resume — 恢复转账提醒\n\
      /stats — 查看监控统计与类型分布\n\
+     /summary [1h|24h] — 查看近 1h/24h 买卖资金汇总与 Top 5 活跃地址\n\
      /recent — 查看最近 10 笔转账\n\
+     /start — 启动并查看机器人摘要\n\n\
+     <b>🪙 代币管理与历史回溯</b>\n\
      /token — 查看当前监控代币详细信息与价格\n\
-     /min 1000 — 设置最低代币提醒数量（支持小数）\n\
-     /min 0 — 恢复全部金额提醒\n\
+     /list — 查看所有监控代币\n\
      /add 合约地址 — 添加监控代币（自动读取名称/精度）\n\
      /remove 合约地址 — 删除（停用）监控代币\n\
-     /list — 查看所有监控代币\n\
+     /backfill [块数|代币 块数] [notify] — 手动补查历史区块（默认静默入库，上限 10,000 块）\n\n\
+     <b>⚙️ 阈值、过滤与定时简报</b>\n\
+     /pause / /resume — 暂停或恢复转账提醒\n\
+     /min 1000 或 /min 0 — 设置全局/单代币最低提醒数量\n\
+     /whale 5000 或 /whale amount 100000 — 热修改大额 USD/数量阈值（0 关闭）\n\
+     /types [buy,sell,...|all] — 设置推送的交易类型过滤\n\
+     /report [09,21|off] — 设置北京时间定时资金简报整点\n\n\
+     <b>🏷️ 地址簿（标签 / 重点盯盘 / 黑名单）</b>\n\
+     /labels — 查看全部地址规则（标签/盯盘/屏蔽）\n\
+     /label 地址 备注名 — 为地址打标签（/unlabel 移除）\n\
+     /watch 地址 [备注名] — 重点盯盘钱包，穿透阈值过滤（/unwatch 取消）\n\
+     /ignore 地址 [备注名] — 屏蔽噪声地址提醒（/unignore 取消）\n\
      /help — 查看本帮助说明\n\n\
      <i>所有管理指令与菜单按钮均受 TELEGRAM_ADMIN_IDS 白名单保护。</i>"
         .to_string()
@@ -515,6 +547,10 @@ pub fn build_menu_keyboard(paused: bool) -> serde_json::Value {
                 { "text": "📈 监控统计", "callback_data": "cmd:stats" }
             ],
             [
+                { "text": "💰 24h 资金汇总", "callback_data": "cmd:summary" },
+                { "text": "🏷️ 地址簿规则", "callback_data": "cmd:labels" }
+            ],
+            [
                 { "text": "📜 最近 10 笔", "callback_data": "cmd:recent" },
                 { "text": "🪙 代币信息", "callback_data": "cmd:token" }
             ],
@@ -528,6 +564,118 @@ pub fn build_menu_keyboard(paused: bool) -> serde_json::Value {
             ]
         ]
     })
+}
+
+pub fn format_address_rules(rules: &[AddressRule]) -> String {
+    if rules.is_empty() {
+        return "🏷️ <b>地址簿（标签 / 重点盯盘 / 屏蔽）</b>\n\n\
+                暂无配置的地址规则。\n\n\
+                快速上手：\n\
+                • <code>/label 0x地址 币安热钱包</code> — 添加备注标签\n\
+                • <code>/watch 0x地址 庄家钱包</code> — 重点盯盘（无视最低阈值）\n\
+                • <code>/ignore 0x地址 刷量机器人</code> — 屏蔽该地址提醒"
+            .to_string();
+    }
+    let watched_cnt = rules.iter().filter(|r| r.is_watched).count();
+    let ignored_cnt = rules.iter().filter(|r| r.is_ignored).count();
+    let mut out = format!(
+        "🏷️ <b>地址簿规则（共 {} 条 · ⭐ 盯盘 {watched_cnt} · 🚫 屏蔽 {ignored_cnt}）</b>\n",
+        rules.len()
+    );
+    for (idx, r) in rules.iter().take(40).enumerate() {
+        let mut badges = Vec::new();
+        if r.is_watched {
+            badges.push("⭐ 重点盯盘");
+        }
+        if r.is_ignored {
+            badges.push("🚫 已屏蔽");
+        }
+        let badge_str = if badges.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", badges.join(" · "))
+        };
+        let label_str = r
+            .label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|l| format!(" <b>{}</b>", escape_html(l)))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "\n{}.{label_str}{badge_str}\n   <code>{}</code>",
+            idx + 1,
+            escape_html(&r.checksum_address),
+        ));
+    }
+    if rules.len() > 40 {
+        out.push_str("\n\n<i>仅展示前 40 条，完整列表请在网页控制台查看。</i>");
+    }
+    out
+}
+
+pub fn format_period_summary(s: &PeriodSummary, is_scheduled: bool) -> String {
+    let title = if is_scheduled {
+        format!("🗞 <b>BSC 监控定时资金简报（近 {} 小时）</b>", s.hours)
+    } else {
+        format!("💰 <b>BSC 监控资金汇总（近 {} 小时）</b>", s.hours)
+    };
+
+    let format_top_list = |items: &[crate::types::TopAddressStat]| -> String {
+        if items.is_empty() {
+            return "  暂无记录".to_string();
+        }
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let lbl = item
+                    .label
+                    .as_deref()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| format!("🏷️ <b>[{}]</b> ", escape_html(l)))
+                    .unwrap_or_default();
+                let usd_part = item
+                    .total_usd
+                    .as_deref()
+                    .map(|u| format!(" · {}", escape_html(u)))
+                    .unwrap_or_default();
+                format!(
+                    "  {}. {lbl}<code>{}</code> — {} 笔{usd_part}",
+                    i + 1,
+                    escape_html(&short_addr(&item.address)),
+                    item.tx_count
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    format!(
+        "{title}\n\n\
+         <b>交易概况</b>\n\
+         捕获总笔数：<b>{}</b>（大额：{} 笔）\n\
+         🟢 买入：<b>{}</b> 笔 · 估算 <b>{}</b>\n\
+         🔴 卖出：<b>{}</b> 笔 · 估算 <b>{}</b>\n\
+         💵 估算总成交额：<b>{}</b>\n\
+         其他类型：转账 {} · 铸造 {} · 销毁 {} · 未知 {}\n\n\
+         <b>📤 Top 5 活跃转出地址</b>\n{}\n\n\
+         <b>📥 Top 5 活跃接收地址</b>\n{}\n\n\
+         统计时间：{} (UTC+8)",
+        insert_commas(&s.total_events.to_string()),
+        insert_commas(&s.whale_count.to_string()),
+        insert_commas(&s.buy_count.to_string()),
+        escape_html(&s.buy_usd_total),
+        insert_commas(&s.sell_count.to_string()),
+        escape_html(&s.sell_usd_total),
+        escape_html(&s.total_usd_volume),
+        s.transfer_count,
+        s.mint_count,
+        s.burn_count,
+        s.unknown_count,
+        format_top_list(&s.top_senders),
+        format_top_list(&s.top_receivers),
+        format_beijing_time(Utc::now().timestamp()),
+    )
 }
 
 /// Format active health check report for `/check` (no test alert sent to notification channel).
@@ -689,8 +837,11 @@ pub fn format_test_preview_alert(
         amount_formatted: "1,000,000",
         usd_value: Some(Decimal::from(12_500u64)),
         is_whale: false,
+        is_watched: false,
         from_checksum: "0x0000000000000000000000000000000000001001",
         to_checksum: "0x0000000000000000000000000000000000002002",
+        from_label: None,
+        to_label: None,
         from_balance: Some("5,000,000"),
         to_balance: Some("1,000,000"),
         block_number: latest_block,
@@ -723,8 +874,11 @@ mod tests {
             amount_formatted: "1,000,000",
             usd_value: Some(Decimal::from_str("12500").unwrap()),
             is_whale: true,
+            is_watched: true,
             from_checksum: "0x1111111111111111111111111111111111111111",
             to_checksum: "0x2222222222222222222222222222222222222222",
+            from_label: Some("币安热钱包"),
+            to_label: Some("重点鲸鱼 #1"),
             from_balance: Some("500,000"),
             to_balance: Some("1,000,000"),
             block_number: 137_884_170,
@@ -735,7 +889,10 @@ mod tests {
         };
 
         let msg = format_transfer_alert(&view);
+        assert!(msg.contains("重点钱包异动"));
         assert!(msg.contains("大额转账预警"));
+        assert!(msg.contains("[币安热钱包]"));
+        assert!(msg.contains("[重点鲸鱼 #1]"));
         assert!(msg.contains("🚨 <b>BSC 代币转移监控</b>"));
         assert!(msg.contains("PREDICT"));
         assert!(msg.contains("买入"));

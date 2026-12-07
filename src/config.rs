@@ -44,6 +44,10 @@ pub struct Config {
     pub known_dex_pools: HashSet<Address>,
     /// Optional password/token protecting web dashboard control operations (`WEB_ADMIN_TOKEN`)
     pub web_admin_token: Option<String>,
+    /// Optional dedicated Telegram chat/group ID for whale & watched-wallet alert routing (`WHALE_CHAT_ID`)
+    pub whale_chat_id: Option<String>,
+    /// Optional Beijing-time (UTC+8) hours (0-23) to send scheduled digest reports (`DAILY_REPORT_HOURS`, e.g. "09,21")
+    pub daily_report_hours: Vec<u8>,
 }
 
 /// Mask sensitive URL parts (userinfo, query string, long path tokens) for safe logging.
@@ -205,6 +209,16 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let whale_chat_id = get("WHALE_CHAT_ID")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let daily_report_hours = match get("DAILY_REPORT_HOURS") {
+            Some(raw) if !raw.trim().is_empty() => crate::types::parse_daily_report_hours(&raw)
+                .context("invalid DAILY_REPORT_HOURS")?,
+            _ => Vec::new(),
+        };
+
         Ok(Self {
             telegram_bot_token,
             telegram_chat_id,
@@ -237,6 +251,8 @@ impl Config {
             retry_on_ambiguous_send,
             known_dex_pools,
             web_admin_token,
+            whale_chat_id,
+            daily_report_hours,
         })
     }
 }

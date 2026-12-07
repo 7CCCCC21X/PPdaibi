@@ -2,6 +2,7 @@
   "use strict";
 
   const STORAGE_KEY = "bsc_monitor_web_admin_token";
+  const ALL_TYPES = ["buy", "sell", "transfer", "mint", "burn", "unknown"];
 
   const state = {
     adminToken: localStorage.getItem(STORAGE_KEY) || "",
@@ -15,6 +16,14 @@
     overview: null,
     tokens: [],
     transfers: [],
+    addresses: [],
+    addressFilter: "all",
+    addressFormMode: "label",
+    modalAddressTarget: null,
+    modalAddressMode: "label",
+    summaryHours: 24,
+    summary: null,
+    notifyTypesDirty: false,
     deadLetters: [],
     seenTransferKeys: new Set(),
     initializedFeed: false,
@@ -65,7 +74,7 @@
     return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
   }
 
-  function playChime(isWhale) {
+  function playChime(isPriority) {
     if (!state.soundEnabled) return;
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -78,16 +87,16 @@
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = "sine";
-      osc.frequency.setValueAtTime(isWhale ? 880 : 660, now);
-      if (isWhale) {
+      osc.frequency.setValueAtTime(isPriority ? 880 : 660, now);
+      if (isPriority) {
         osc.frequency.setValueAtTime(1100, now + 0.09);
       }
       gain.gain.setValueAtTime(0.06, now);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + (isWhale ? 0.28 : 0.16));
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + (isPriority ? 0.28 : 0.16));
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.start(now);
-      osc.stop(now + (isWhale ? 0.3 : 0.18));
+      osc.stop(now + (isPriority ? 0.3 : 0.18));
     } catch {
       // Audio playback blocked before user gesture
     }
@@ -145,7 +154,11 @@
     document.querySelectorAll(".view-section").forEach((sec) => {
       sec.classList.toggle("active", sec.id === `view-${view}`);
     });
-    if (view === "health") {
+    if (view === "analytics") {
+      loadSummary();
+    } else if (view === "addresses") {
+      loadAddresses();
+    } else if (view === "health") {
       loadDeadLetters();
       runActiveDiagnostics(true);
     }
@@ -182,7 +195,8 @@
       badge.textContent = "控制已锁定";
       badge.className = "badge badge-burn";
       notice.style.display = "flex";
-      noticeText.textContent = "当前处于只读保护模式，解锁后可控制开关、阈值、代币与队列重发";
+      noticeText.textContent =
+        "当前处于只读保护模式，解锁后可控制开关、阈值、地址簿、历史回溯与队列重发";
       bannerBtn.style.display = "inline-flex";
     }
   }
@@ -200,6 +214,7 @@
   function closeAllOverlays() {
     $("auth-modal").classList.remove("open");
     $("token-min-modal").classList.remove("open");
+    $("address-modal").classList.remove("open");
     $("transfer-drawer").classList.remove("open");
   }
 
@@ -283,6 +298,13 @@
       .join("");
   }
 
+  function syncNotifyTypeChips(typesList) {
+    const enabled = new Set(Array.isArray(typesList) ? typesList : ALL_TYPES);
+    document.querySelectorAll("#notify-type-chips .type-chip").forEach((chip) => {
+      chip.classList.toggle("active", enabled.has(chip.dataset.notifyType));
+    });
+  }
+
   function renderOverview(data) {
     state.overview = data;
     state.authConfigured = Boolean(data.auth_configured);
@@ -308,6 +330,9 @@
 
     // Nav pills
     $("nav-badge-today").textContent = formatInt(data.stats.today_events);
+    const addrCounts = data.address_rule_counts || { total: 0, watched: 0, ignored: 0 };
+    $("nav-badge-addresses").textContent = formatInt(addrCounts.total);
+
     const deadPill = $("nav-badge-dead");
     if (data.stats.queue.dead_letter > 0) {
       deadPill.style.display = "inline-block";
@@ -355,6 +380,36 @@
     const minInput = $("input-min-amount");
     if (document.activeElement !== minInput) {
       minInput.value = data.min_transfer_amount || "0";
+    }
+
+    const whaleUsdInput = $("input-whale-usd");
+    if (document.activeElement !== whaleUsdInput) {
+      whaleUsdInput.value = data.whale_threshold_usd || "0";
+    }
+    const whaleAmtInput = $("input-whale-amount");
+    if (document.activeElement !== whaleAmtInput) {
+      whaleAmtInput.value = data.whale_threshold_amount || "0";
+    }
+
+    const whaleBadge = $("whale-channel-badge");
+    if (data.whale_chat_configured) {
+      whaleBadge.textContent = "独立大额群已启用";
+      whaleBadge.className = "badge badge-buy";
+    } else {
+      whaleBadge.textContent = "主群推送";
+      whaleBadge.className = "badge badge-unknown";
+    }
+
+    if (!state.notifyTypesDirty && Array.isArray(data.notify_types)) {
+      syncNotifyTypeChips(data.notify_types);
+    }
+
+    const reportInput = $("input-report-hours");
+    if (document.activeElement !== reportInput) {
+      const hrs = Array.isArray(data.daily_report_hours) ? data.daily_report_hours : [];
+      reportInput.value = hrs.length
+        ? hrs.map((h) => String(h).padStart(2, "0")).join(",")
+        : "";
     }
 
     renderDistribution(data.stats.type_breakdown || {});
@@ -430,6 +485,9 @@
         const toggleBtn = t.enabled
           ? `<button class="btn btn-sm btn-danger" type="button" data-action="remove-token" data-addr="${escapeHtml(t.checksum_address)}">停止监控</button>`
           : `<button class="btn btn-sm btn-success" type="button" data-action="enable-token" data-addr="${escapeHtml(t.checksum_address)}">重新启用</button>`;
+        const backfillBtn = t.enabled
+          ? `<button class="btn btn-sm" type="button" data-action="backfill-token" data-addr="${escapeHtml(t.checksum_address)}" data-sym="${escapeHtml(t.symbol)}">回溯 500 块</button>`
+          : "";
         return `
           <article class="token-card ${t.enabled ? "" : "disabled"}">
             <div class="token-head">
@@ -452,6 +510,7 @@
             <div class="token-footer">
               ${toggleBtn}
               <button class="btn btn-sm" type="button" data-action="token-min" data-addr="${escapeHtml(t.checksum_address)}" data-sym="${escapeHtml(t.symbol)}" data-cur="${escapeHtml(t.min_transfer_amount || "0")}">设单独阈值</button>
+              ${backfillBtn}
               <a class="btn btn-sm btn-ghost" href="https://bscscan.com/token/${escapeHtml(t.checksum_address)}" target="_blank" rel="noopener noreferrer">BscScan</a>
               <a class="btn btn-sm btn-ghost" href="https://dexscreener.com/bsc/${escapeHtml(t.checksum_address)}" target="_blank" rel="noopener noreferrer">行情</a>
             </div>
@@ -469,7 +528,7 @@
       if (tokenFilter && r.token_address.toLowerCase() !== tokenFilter) return false;
       if (typeFilter && r.transfer_type !== typeFilter) return false;
       if (search) {
-        const hay = `${r.tx_hash} ${r.from_address} ${r.to_address} ${r.token_symbol}`.toLowerCase();
+        const hay = `${r.tx_hash} ${r.from_address} ${r.to_address} ${r.from_label || ""} ${r.to_label || ""} ${r.token_symbol}`.toLowerCase();
         if (!hay.includes(search)) return false;
       }
       return true;
@@ -480,7 +539,7 @@
     const tbody = $("transfers-tbody");
     const filtered = getFilteredTransfers();
 
-    $("transfers-meta").textContent = `当前显示 ${filtered.length} / ${state.transfers.length} 笔 · 点击任意行查看完整余额与交易详情`;
+    $("transfers-meta").textContent = `当前显示 ${filtered.length} / ${state.transfers.length} 笔 · 点击任意行查看完整余额、快捷打标签或加入重点盯盘`;
 
     if (!filtered.length) {
       tbody.innerHTML = `<tr><td colspan="6" class="empty-state">暂无符合筛选条件的链上转账记录</td></tr>`;
@@ -492,7 +551,14 @@
         const key = `${r.tx_hash}:${r.log_index}`;
         const flashCls = newKeys.has(key) ? "is-new" : "";
         const typeCls = `badge-${escapeHtml(r.transfer_type || "unknown")}`;
+        const watchedHtml = r.is_watched ? `<span class="badge badge-watched">重点</span>` : "";
         const whaleHtml = r.is_whale ? `<span class="badge badge-whale">大额</span>` : "";
+        const fromLabelHtml = r.from_label
+          ? `<span class="label-chip" title="${escapeHtml(r.from_label)}">${escapeHtml(r.from_label)}</span>`
+          : "";
+        const toLabelHtml = r.to_label
+          ? `<span class="label-chip" title="${escapeHtml(r.to_label)}">${escapeHtml(r.to_label)}</span>`
+          : "";
         const usdHtml = r.usd_formatted
           ? `<span class="amount-sub mono">${escapeHtml(r.usd_formatted)}</span>`
           : "";
@@ -505,7 +571,7 @@
               <div style="font-size:11px;color:var(--text-muted);">${escapeHtml(rel)} · ${srcTag}${r.filtered_out ? " · 已过滤" : ""}</div>
             </td>
             <td>
-              <span class="badge ${typeCls}">${escapeHtml(r.transfer_type_zh)}</span>${whaleHtml}
+              <span class="badge ${typeCls}">${escapeHtml(r.transfer_type_zh)}</span>${watchedHtml}${whaleHtml}
             </td>
             <td class="amount-main mono">
               ${escapeHtml(r.amount_formatted)} ${escapeHtml(r.token_symbol)}
@@ -515,11 +581,13 @@
               <div class="addr-stack mono">
                 <div class="addr-row">
                   <span class="addr-tag">出</span>
+                  ${fromLabelHtml}
                   <a href="https://bscscan.com/address/${escapeHtml(r.from_address)}" target="_blank" rel="noopener noreferrer" data-stop-drawer="1" title="${escapeHtml(r.from_address)}">${escapeHtml(shortAddr(r.from_address))}</a>
                   <button class="copy-chip" type="button" data-copy="${escapeHtml(r.from_address)}" data-label="转出地址" data-stop-drawer="1">复制</button>
                 </div>
                 <div class="addr-row">
                   <span class="addr-tag">入</span>
+                  ${toLabelHtml}
                   <a href="https://bscscan.com/address/${escapeHtml(r.to_address)}" target="_blank" rel="noopener noreferrer" data-stop-drawer="1" title="${escapeHtml(r.to_address)}">${escapeHtml(shortAddr(r.to_address))}</a>
                   <button class="copy-chip" type="button" data-copy="${escapeHtml(r.to_address)}" data-label="接收地址" data-stop-drawer="1">复制</button>
                 </div>
@@ -544,11 +612,19 @@
     const r = state.transfers.find((x) => `${x.tx_hash}:${x.log_index}` === txKey);
     if (!r) return;
     const typeCls = `badge-${escapeHtml(r.transfer_type || "unknown")}`;
+    const watchedHtml = r.is_watched ? `<span class="badge badge-watched">重点钱包</span>` : "";
     const whaleHtml = r.is_whale ? `<span class="badge badge-whale">大额预警</span>` : "";
+    const fromLbl = r.from_label
+      ? `<span class="label-chip">${escapeHtml(r.from_label)}</span>`
+      : "";
+    const toLbl = r.to_label
+      ? `<span class="label-chip">${escapeHtml(r.to_label)}</span>`
+      : "";
+
     $("drawer-title").textContent = `${r.token_symbol} 转账详情`;
     $("drawer-body").innerHTML = `
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
-        <div><span class="badge ${typeCls}">${escapeHtml(r.transfer_type_zh)}</span>${whaleHtml}</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div><span class="badge ${typeCls}">${escapeHtml(r.transfer_type_zh)}</span>${watchedHtml}${whaleHtml}</div>
         <span class="mono" style="font-size:12px;color:var(--text-muted);">${escapeHtml(r.time_beijing)} (UTC+8)</span>
       </div>
 
@@ -560,20 +636,30 @@
 
       <div class="detail-kv">
         <div class="detail-k">
-          <span>转出地址 (From)</span>
+          <span style="display:inline-flex;align-items:center;gap:6px;">转出地址 (From) ${fromLbl}</span>
           <button class="copy-chip" type="button" data-copy="${escapeHtml(r.from_address)}" data-label="转出地址">复制完整地址</button>
         </div>
         <div class="detail-v mono">${escapeHtml(r.from_address)}</div>
         <div style="font-size:12px;color:var(--text-secondary);margin-top:6px;">剩余余额：<span class="mono">${escapeHtml(r.from_balance || "暂不可用")}</span></div>
+        <div class="drawer-quick-actions">
+          <button class="btn btn-sm btn-ghost" type="button" data-action="quick-label" data-addr="${escapeHtml(r.from_address)}">打标签</button>
+          <button class="btn btn-sm btn-ghost" type="button" data-action="quick-watch" data-addr="${escapeHtml(r.from_address)}">重点盯盘</button>
+          <button class="btn btn-sm btn-ghost" type="button" data-action="quick-ignore" data-addr="${escapeHtml(r.from_address)}">屏蔽提醒</button>
+        </div>
       </div>
 
       <div class="detail-kv">
         <div class="detail-k">
-          <span>接收地址 (To)</span>
+          <span style="display:inline-flex;align-items:center;gap:6px;">接收地址 (To) ${toLbl}</span>
           <button class="copy-chip" type="button" data-copy="${escapeHtml(r.to_address)}" data-label="接收地址">复制完整地址</button>
         </div>
         <div class="detail-v mono">${escapeHtml(r.to_address)}</div>
         <div style="font-size:12px;color:var(--text-secondary);margin-top:6px;">最新余额：<span class="mono">${escapeHtml(r.to_balance || "暂不可用")}</span></div>
+        <div class="drawer-quick-actions">
+          <button class="btn btn-sm btn-ghost" type="button" data-action="quick-label" data-addr="${escapeHtml(r.to_address)}">打标签</button>
+          <button class="btn btn-sm btn-ghost" type="button" data-action="quick-watch" data-addr="${escapeHtml(r.to_address)}">重点盯盘</button>
+          <button class="btn btn-sm btn-ghost" type="button" data-action="quick-ignore" data-addr="${escapeHtml(r.to_address)}">屏蔽提醒</button>
+        </div>
       </div>
 
       <div class="detail-kv">
@@ -599,6 +685,177 @@
       </div>
     `;
     $("transfer-drawer").classList.add("open");
+  }
+
+  function renderRankList(containerId, items) {
+    const el = $(containerId);
+    if (!items || !items.length) {
+      el.innerHTML = `<div class="empty-state" style="padding:20px;">该时间窗口内暂无交易记录</div>`;
+      return;
+    }
+    el.innerHTML = items
+      .map((item, idx) => {
+        const lbl = item.label
+          ? `<span class="label-chip">${escapeHtml(item.label)}</span>`
+          : "";
+        return `
+          <div class="rank-row">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span class="rank-idx mono">${idx + 1}</span>
+              ${lbl}
+              <a class="mono" href="https://bscscan.com/address/${escapeHtml(item.address)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(item.address)}">${escapeHtml(shortAddr(item.address))}</a>
+              <button class="copy-chip" type="button" data-copy="${escapeHtml(item.address)}" data-label="地址">复制</button>
+            </div>
+            <div class="mono" style="text-align:right;white-space:nowrap;">
+              <div style="font-weight:600;color:var(--text-primary);">${escapeHtml(item.total_usd || "-")}</div>
+              <div style="font-size:11px;color:var(--text-muted);">${formatInt(item.tx_count)} 笔</div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function renderSummary(s) {
+    state.summary = s;
+    $("summary-meta").textContent = `近 ${s.hours} 小时链上统计 · 精确 Decimal 估值聚合 · 自动关联地址簿备注标签`;
+    $("sum-total-events").textContent = formatInt(s.total_events);
+    $("sum-whales").textContent = `大额 ${formatInt(s.whale_count)} 笔`;
+    $("sum-buy-usd").textContent = s.buy_usd_total || "$0.00";
+    $("sum-buy-cnt").textContent = `${formatInt(s.buy_count)} 笔买入`;
+    $("sum-sell-usd").textContent = s.sell_usd_total || "$0.00";
+    $("sum-sell-cnt").textContent = `${formatInt(s.sell_count)} 笔卖出`;
+    $("sum-total-usd").textContent = s.total_usd_volume || "$0.00";
+    $("sum-other-cnt").textContent = `转账 ${formatInt(s.transfer_count)} · 铸造 ${formatInt(s.mint_count)} · 销毁 ${formatInt(s.burn_count)} · 未知 ${formatInt(s.unknown_count)}`;
+
+    renderRankList("top-senders-list", s.top_senders || []);
+    renderRankList("top-receivers-list", s.top_receivers || []);
+  }
+
+  async function loadSummary() {
+    try {
+      const s = await apiFetch(`/api/summary?hours=${state.summaryHours}`);
+      renderSummary(s);
+    } catch (e) {
+      toast(`加载资金汇总失败：${e.message}`, "err");
+    }
+  }
+
+  function setAddressFormMode(mode) {
+    state.addressFormMode = mode;
+    document.querySelectorAll("#addr-mode-picker .mode-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mode === mode);
+    });
+  }
+
+  function setModalAddressMode(mode) {
+    state.modalAddressMode = mode;
+    document.querySelectorAll("#modal-addr-mode-picker .mode-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.modalMode === mode);
+    });
+  }
+
+  function renderAddresses() {
+    const all = state.addresses || [];
+    const watchedCnt = all.filter((r) => r.is_watched).length;
+    const ignoredCnt = all.filter((r) => r.is_ignored).length;
+    $("addr-summary-text").textContent = `共 ${all.length} 条 · 重点盯盘 ${watchedCnt} · 已屏蔽 ${ignoredCnt}`;
+    $("nav-badge-addresses").textContent = String(all.length);
+
+    const filtered = all.filter((r) => {
+      if (state.addressFilter === "watched") return r.is_watched;
+      if (state.addressFilter === "ignored") return r.is_ignored;
+      return true;
+    });
+
+    const el = $("address-rules-list");
+    if (!filtered.length) {
+      el.innerHTML = `<div class="empty-state" style="padding:24px;">当前筛选下暂无地址规则</div>`;
+      return;
+    }
+
+    el.innerHTML = filtered
+      .map((r) => {
+        const modeBadge = r.is_watched
+          ? `<span class="badge badge-watched">重点盯盘</span>`
+          : r.is_ignored
+            ? `<span class="badge badge-sell">已屏蔽</span>`
+            : `<span class="badge badge-transfer">仅备注</span>`;
+        const lbl = r.label ? escapeHtml(r.label) : "未命名地址";
+        return `
+          <div class="rule-row">
+            <div class="rule-main">
+              <div class="rule-title">
+                <span>${lbl}</span>
+                ${modeBadge}
+              </div>
+              <div class="rule-addr mono">${escapeHtml(r.checksum_address)}</div>
+            </div>
+            <div class="inline-row">
+              <button class="btn btn-sm btn-ghost" type="button" data-copy="${escapeHtml(r.checksum_address)}" data-label="地址">复制</button>
+              <button class="btn btn-sm" type="button" data-action="edit-address" data-addr="${escapeHtml(r.checksum_address)}">编辑</button>
+              <button class="btn btn-sm btn-danger" type="button" data-action="delete-address" data-addr="${escapeHtml(r.checksum_address)}">删除</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  async function loadAddresses() {
+    try {
+      const rules = await apiFetch("/api/addresses");
+      state.addresses = Array.isArray(rules) ? rules : [];
+      renderAddresses();
+    } catch {
+      // Ignore transient load error
+    }
+  }
+
+  function findRuleByAddress(addr) {
+    const low = String(addr || "").toLowerCase();
+    return (state.addresses || []).find((r) => r.address.toLowerCase() === low) || null;
+  }
+
+  function openAddressModal(addr) {
+    if (!ensureUnlocked()) return;
+    const existing = findRuleByAddress(addr);
+    state.modalAddressTarget = addr;
+    $("addr-modal-address").textContent = addr;
+    $("input-modal-addr-label").value = existing?.label || "";
+    const mode = existing?.is_watched ? "watch" : existing?.is_ignored ? "ignore" : "label";
+    setModalAddressMode(mode);
+    $("address-modal").classList.add("open");
+    setTimeout(() => $("input-modal-addr-label").focus(), 40);
+  }
+
+  async function upsertAddressRule(payload, successMsg) {
+    if (!ensureUnlocked()) return false;
+    try {
+      await apiFetch("/api/control/addresses", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      toast(successMsg || "地址规则已保存", "ok");
+      await Promise.all([loadAddresses(), refreshAll(true)]);
+      return true;
+    } catch (e) {
+      handleControlError(e);
+      return false;
+    }
+  }
+
+  async function deleteAddressRule(addr) {
+    if (!ensureUnlocked()) return;
+    try {
+      await apiFetch(`/api/control/addresses/${encodeURIComponent(addr)}`, {
+        method: "DELETE",
+      });
+      toast(`已移除地址规则 ${shortAddr(addr)}`, "ok");
+      await Promise.all([loadAddresses(), refreshAll(true)]);
+    } catch (e) {
+      handleControlError(e);
+    }
   }
 
   function renderCheckReport(r) {
@@ -662,8 +919,8 @@
   function renderDeadLetters(items) {
     state.deadLetters = items;
     const el = $("dead-letter-list");
-    const retryBtn = $("btn-retry-dead");
-    retryBtn.disabled = items.length === 0;
+    $("btn-retry-dead").disabled = items.length === 0;
+    $("btn-clear-dead").disabled = items.length === 0;
     if (!items.length) {
       el.innerHTML = `<div class="empty-state" style="padding:20px;">当前没有发送失败的死信消息</div>`;
       return;
@@ -702,17 +959,17 @@
       ]);
 
       const newKeys = new Set();
-      let hasNewWhale = false;
+      let hasPriorityNew = false;
       if (state.initializedFeed) {
         for (const r of transfers) {
           const k = `${r.tx_hash}:${r.log_index}`;
           if (!state.seenTransferKeys.has(k)) {
             newKeys.add(k);
-            if (r.is_whale) hasNewWhale = true;
+            if (r.is_whale || r.is_watched) hasPriorityNew = true;
           }
         }
         if (newKeys.size > 0) {
-          playChime(hasNewWhale);
+          playChime(hasPriorityNew);
         }
       }
       state.seenTransferKeys = new Set(transfers.map((r) => `${r.tx_hash}:${r.log_index}`));
@@ -722,7 +979,11 @@
       renderOverview(overview);
       state.transfers = transfers;
       renderTransfers(newKeys);
-      if (state.activeView === "health") {
+      if (state.activeView === "analytics") {
+        loadSummary();
+      } else if (state.activeView === "addresses") {
+        loadAddresses();
+      } else if (state.activeView === "health") {
         loadDeadLetters();
       }
     } catch (e) {
@@ -771,7 +1032,10 @@
       "数量",
       "USD估值",
       "大额标识",
+      "重点盯盘",
+      "转出标签",
       "转出地址",
+      "接收标签",
       "接收地址",
       "区块高度",
       "监控延迟(ms)",
@@ -789,7 +1053,10 @@
           r.amount_formatted,
           r.usd_formatted || "",
           r.is_whale ? "是" : "否",
+          r.is_watched ? "是" : "否",
+          r.from_label || "",
           r.from_address,
+          r.to_label || "",
           r.to_address,
           r.block_number,
           r.detect_latency_ms,
@@ -835,6 +1102,102 @@
       await refreshAll(true);
     } catch (e) {
       handleControlError(e);
+    }
+  }
+
+  async function saveWhaleThresholds() {
+    if (!ensureUnlocked()) return;
+    const usd = $("input-whale-usd").value.trim();
+    const amount = $("input-whale-amount").value.trim();
+    try {
+      const res = await apiFetch("/api/control/whale", {
+        method: "POST",
+        body: JSON.stringify({ usd: usd || "0", amount: amount || "0" }),
+      });
+      toast(
+        `大额阈值已更新（USD: ${res.whale_threshold_usd || "关闭"} / 数量: ${res.whale_threshold_amount || "关闭"}）`,
+        "ok"
+      );
+      await refreshAll(true);
+    } catch (e) {
+      handleControlError(e);
+    }
+  }
+
+  async function saveNotifyTypes() {
+    if (!ensureUnlocked()) return;
+    const types = [...document.querySelectorAll("#notify-type-chips .type-chip.active")].map(
+      (el) => el.dataset.notifyType
+    );
+    if (!types.length) {
+      toast("至少需要保留一种推送交易类型", "warn");
+      return;
+    }
+    try {
+      const res = await apiFetch("/api/control/types", {
+        method: "POST",
+        body: JSON.stringify({ types }),
+      });
+      state.notifyTypesDirty = false;
+      syncNotifyTypeChips(res.notify_types);
+      toast(`已保存通知交易类型过滤（共 ${res.notify_types.length} 种）`, "ok");
+      await refreshAll(true);
+    } catch (e) {
+      handleControlError(e);
+    }
+  }
+
+  async function saveReportHours(raw) {
+    if (!ensureUnlocked()) return;
+    const hours = String(raw ?? "").trim();
+    try {
+      const res = await apiFetch("/api/control/report", {
+        method: "POST",
+        body: JSON.stringify({ hours: hours || "off" }),
+      });
+      const list = res.daily_report_hours || [];
+      toast(
+        list.length
+          ? `定时 24h 简报已设为北京时间 ${list.map((h) => `${String(h).padStart(2, "0")}:00`).join("、")}`
+          : "已关闭定时资金简报",
+        "ok"
+      );
+      await refreshAll(true);
+    } catch (e) {
+      handleControlError(e);
+    }
+  }
+
+  async function runBackfill(tokenAddress = null, symbol = null, blocks = 500, triggerBtn = null) {
+    if (!ensureUnlocked()) return;
+    const prevText = triggerBtn ? triggerBtn.textContent : "";
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "回溯中...";
+    }
+    try {
+      const res = await apiFetch("/api/control/backfill", {
+        method: "POST",
+        body: JSON.stringify({
+          blocks,
+          token_address: tokenAddress || undefined,
+          notify: false,
+        }),
+      });
+      const rep = res.report;
+      const scope = symbol ? `${symbol} ` : "全部代币 ";
+      toast(
+        `${scope}回溯完成 (#${formatInt(rep.from_block)} → #${formatInt(rep.to_block)})：扫描 ${rep.scanned_logs} 条，新增入库 ${rep.inserted_events} 笔`,
+        "ok"
+      );
+      await refreshAll(true);
+    } catch (e) {
+      handleControlError(e);
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = prevText;
+      }
     }
   }
 
@@ -923,6 +1286,17 @@
     }
   }
 
+  async function clearDeadLetters() {
+    if (!ensureUnlocked()) return;
+    try {
+      const res = await apiFetch("/api/control/queue/dead", { method: "DELETE" });
+      toast(`已清空 ${res.deleted} 条死信记录`, "ok");
+      await Promise.all([refreshAll(true), loadDeadLetters()]);
+    } catch (e) {
+      handleControlError(e);
+    }
+  }
+
   function handleControlError(e) {
     if (e && e.status === 401) {
       state.unlocked = false;
@@ -962,7 +1336,86 @@
     $("btn-panel-check").addEventListener("click", () => runActiveDiagnostics(false));
     $("btn-export-csv").addEventListener("click", exportCsv);
     $("btn-retry-dead").addEventListener("click", retryDeadLetters);
+    $("btn-clear-dead").addEventListener("click", clearDeadLetters);
 
+    // Analytics period toggle
+    document.querySelectorAll("[data-summary-hours]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.summaryHours = Number(btn.dataset.summaryHours) || 24;
+        document.querySelectorAll("[data-summary-hours]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        loadSummary();
+      });
+    });
+    $("btn-refresh-summary").addEventListener("click", loadSummary);
+
+    // Address book form & filter
+    document.querySelectorAll("#addr-mode-picker .mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setAddressFormMode(btn.dataset.mode));
+    });
+    document.querySelectorAll("#modal-addr-mode-picker .mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setModalAddressMode(btn.dataset.modalMode));
+    });
+    document.querySelectorAll("[data-addr-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.addressFilter = btn.dataset.addrFilter;
+        document.querySelectorAll("[data-addr-filter]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        renderAddresses();
+      });
+    });
+
+    $("btn-save-address").addEventListener("click", async () => {
+      const address = $("input-addr-address").value.trim();
+      const label = $("input-addr-label").value.trim();
+      if (!address) {
+        toast("请输入 BSC 地址", "warn");
+        return;
+      }
+      const ok = await upsertAddressRule(
+        {
+          address,
+          label: label || null,
+          is_watched: state.addressFormMode === "watch",
+          is_ignored: state.addressFormMode === "ignore",
+        },
+        "地址簿规则已保存"
+      );
+      if (ok) {
+        $("input-addr-address").value = "";
+        $("input-addr-label").value = "";
+        setAddressFormMode("label");
+      }
+    });
+    $("btn-reset-address-form").addEventListener("click", () => {
+      $("input-addr-address").value = "";
+      $("input-addr-label").value = "";
+      setAddressFormMode("label");
+    });
+
+    // Address quick modal
+    $("btn-addr-modal-cancel").addEventListener("click", closeAllOverlays);
+    $("btn-addr-modal-save").addEventListener("click", async () => {
+      if (!state.modalAddressTarget) return;
+      const label = $("input-modal-addr-label").value.trim();
+      const ok = await upsertAddressRule(
+        {
+          address: state.modalAddressTarget,
+          label: label || null,
+          is_watched: state.modalAddressMode === "watch",
+          is_ignored: state.modalAddressMode === "ignore",
+        },
+        "地址规则已更新"
+      );
+      if (ok) closeAllOverlays();
+    });
+    $("input-modal-addr-label").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") $("btn-addr-modal-save").click();
+    });
+
+    // Auth modal
     $("btn-auth").addEventListener("click", () => {
       if (state.unlocked) {
         state.unlocked = false;
@@ -981,6 +1434,7 @@
       if (e.key === "Enter") submitAdminToken();
     });
 
+    // Token min modal
     $("btn-token-min-cancel").addEventListener("click", closeAllOverlays);
     $("btn-token-min-save").addEventListener("click", saveTokenMin);
     $("input-token-min").addEventListener("keydown", (e) => {
@@ -988,12 +1442,13 @@
     });
 
     $("btn-drawer-close").addEventListener("click", closeAllOverlays);
-    ["auth-modal", "token-min-modal", "transfer-drawer"].forEach((id) => {
+    ["auth-modal", "token-min-modal", "address-modal", "transfer-drawer"].forEach((id) => {
       $(id).addEventListener("click", (e) => {
         if (e.target === $(id)) closeAllOverlays();
       });
     });
 
+    // Controls: pause, min, whale, types, report, backfill, tokens
     $("btn-toggle-pause").addEventListener("click", togglePause);
     $("btn-send-test").addEventListener("click", sendTestAlert);
     $("btn-save-min").addEventListener("click", () =>
@@ -1002,6 +1457,35 @@
     document.querySelectorAll(".preset-min").forEach((btn) => {
       btn.addEventListener("click", () => saveGlobalMin(btn.dataset.min));
     });
+
+    $("btn-save-whale").addEventListener("click", saveWhaleThresholds);
+
+    document.querySelectorAll("#notify-type-chips .type-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        chip.classList.toggle("active");
+        state.notifyTypesDirty = true;
+      });
+    });
+    $("btn-types-all").addEventListener("click", () => {
+      syncNotifyTypeChips(ALL_TYPES);
+      state.notifyTypesDirty = true;
+    });
+    $("btn-types-dex").addEventListener("click", () => {
+      syncNotifyTypeChips(["buy", "sell"]);
+      state.notifyTypesDirty = true;
+    });
+    $("btn-save-types").addEventListener("click", saveNotifyTypes);
+
+    $("btn-save-report").addEventListener("click", () =>
+      saveReportHours($("input-report-hours").value)
+    );
+    document.querySelectorAll(".preset-report").forEach((btn) => {
+      btn.addEventListener("click", () => saveReportHours(btn.dataset.hours));
+    });
+
+    $("btn-backfill-all").addEventListener("click", (e) =>
+      runBackfill(null, null, 500, e.currentTarget)
+    );
 
     $("btn-add-token").addEventListener("click", () =>
       addToken($("input-add-token").value)
@@ -1037,7 +1521,7 @@
       }
     });
 
-    // Delegated clicks for copy, token actions, and row detail drawer
+    // Delegated clicks for copy, token/address actions, and row detail drawer
     document.addEventListener("click", async (e) => {
       const copyBtn = e.target.closest("[data-copy]");
       if (copyBtn) {
@@ -1061,6 +1545,42 @@
           $("input-token-min").value = actBtn.dataset.cur || "0";
           $("token-min-modal").classList.add("open");
           setTimeout(() => $("input-token-min").focus(), 40);
+        } else if (action === "backfill-token") {
+          await runBackfill(addr, actBtn.dataset.sym || "Token", 500, actBtn);
+        } else if (action === "edit-address") {
+          const rule = findRuleByAddress(addr);
+          $("input-addr-address").value = rule ? rule.checksum_address : addr;
+          $("input-addr-label").value = rule?.label || "";
+          setAddressFormMode(
+            rule?.is_watched ? "watch" : rule?.is_ignored ? "ignore" : "label"
+          );
+          $("input-addr-label").focus();
+        } else if (action === "delete-address") {
+          await deleteAddressRule(addr);
+        } else if (action === "quick-label") {
+          openAddressModal(addr);
+        } else if (action === "quick-watch") {
+          const existing = findRuleByAddress(addr);
+          await upsertAddressRule(
+            {
+              address: addr,
+              label: existing?.label || null,
+              is_watched: true,
+              is_ignored: false,
+            },
+            `已将 ${shortAddr(addr)} 加入重点盯盘`
+          );
+        } else if (action === "quick-ignore") {
+          const existing = findRuleByAddress(addr);
+          await upsertAddressRule(
+            {
+              address: addr,
+              label: existing?.label || null,
+              is_watched: false,
+              is_ignored: true,
+            },
+            `已屏蔽 ${shortAddr(addr)} 的提醒通知`
+          );
         }
         return;
       }
@@ -1075,7 +1595,7 @@
 
   async function init() {
     bindEvents();
-    await refreshAll(true);
+    await Promise.all([refreshAll(true), loadAddresses()]);
     await verifyStoredToken();
     startAutoRefresh();
   }

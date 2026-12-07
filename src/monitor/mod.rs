@@ -1,3 +1,4 @@
+pub mod digest;
 pub mod reconciler;
 
 use crate::config::Config;
@@ -8,13 +9,16 @@ use crate::rpc::http::HttpRpcPool;
 use crate::rpc::RpcRuntimeState;
 use crate::telegram::formatter::{format_reorg_alert, format_transfer_alert, TransferAlertView};
 use crate::types::{
-    address_checksum, address_key, parse_address, EventSource, MonitoredToken, NewTransferEvent,
-    ParsedTransferLog, TransferType,
+    address_checksum, address_key, parse_address, AddressRule, EventSource, MonitoredToken,
+    NewTransferEvent, ParsedTransferLog, TransferType, ALL_TRANSFER_TYPES,
 };
 use alloy_primitives::{Address, B256};
+use anyhow::{bail, Result};
 use chrono::Utc;
 use moka::future::Cache;
-use std::collections::HashMap;
+use rust_decimal::Decimal;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -23,15 +27,63 @@ use tracing::{debug, error, info, warn};
 
 const PRIORITY_NORMAL_TRANSFER: i16 = 0;
 const PRIORITY_WHALE_TRANSFER: i16 = 5;
+const PRIORITY_WHALE_CHANNEL: i16 = 8;
 const PRIORITY_REORG_ALERT: i16 = 10;
 const MAX_CONCURRENT_EVENT_WORKERS: usize = 8;
+pub const MAX_MANUAL_BACKFILL_BLOCKS: u64 = 10_000;
 
-/// Shared dynamic configuration & token registry updated live by Telegram admin commands.
+/// Live runtime settings stored in `MonitorState` and backed by `system_state`.
+#[derive(Debug, Clone)]
+pub struct MonitorRuntimeConfig {
+    pub paused: bool,
+    pub min_transfer_amount: String,
+    pub whale_threshold_usd: Option<Decimal>,
+    pub whale_threshold_amount: Option<String>,
+    pub notify_types: HashSet<String>,
+    pub daily_report_hours: Vec<u8>,
+}
+
+impl MonitorRuntimeConfig {
+    pub fn default_all_types() -> HashSet<String> {
+        ALL_TRANSFER_TYPES
+            .iter()
+            .map(|t| t.as_str().to_string())
+            .collect()
+    }
+
+    pub fn from_config(cfg: &Config, paused: bool, min_transfer_amount: String) -> Self {
+        Self {
+            paused,
+            min_transfer_amount,
+            whale_threshold_usd: cfg.whale_threshold_usd,
+            whale_threshold_amount: cfg.whale_threshold_amount.clone(),
+            notify_types: Self::default_all_types(),
+            daily_report_hours: cfg.daily_report_hours.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackfillReport {
+    pub from_block: u64,
+    pub to_block: u64,
+    pub block_count: u64,
+    pub scanned_logs: usize,
+    pub inserted_events: usize,
+    pub notify: bool,
+}
+
+/// Shared dynamic configuration, address book & token registry updated live by Telegram & Web controls.
 pub struct MonitorState {
     tokens: RwLock<HashMap<Address, MonitoredToken>>,
     tokens_watch_tx: watch::Sender<Vec<Address>>,
     paused: AtomicBool,
     min_transfer_amount: RwLock<String>,
+    whale_threshold_usd: RwLock<Option<Decimal>>,
+    whale_threshold_amount: RwLock<Option<String>>,
+    notify_types: RwLock<HashSet<String>>,
+    daily_report_hours: RwLock<Vec<u8>>,
+    address_rules: RwLock<HashMap<Address, AddressRule>>,
 }
 
 impl MonitorState {
@@ -39,6 +91,22 @@ impl MonitorState {
         initial_tokens: Vec<MonitoredToken>,
         paused: bool,
         min_transfer_amount: String,
+    ) -> (Arc<Self>, watch::Receiver<Vec<Address>>) {
+        let runtime = MonitorRuntimeConfig {
+            paused,
+            min_transfer_amount,
+            whale_threshold_usd: Some(Decimal::from(10_000u64)),
+            whale_threshold_amount: None,
+            notify_types: MonitorRuntimeConfig::default_all_types(),
+            daily_report_hours: Vec::new(),
+        };
+        Self::with_config(initial_tokens, Vec::new(), runtime)
+    }
+
+    pub fn with_config(
+        initial_tokens: Vec<MonitoredToken>,
+        initial_rules: Vec<AddressRule>,
+        runtime: MonitorRuntimeConfig,
     ) -> (Arc<Self>, watch::Receiver<Vec<Address>>) {
         let mut map = HashMap::new();
         let mut addrs = Vec::new();
@@ -50,12 +118,23 @@ impl MonitorState {
                 }
             }
         }
+        let mut rules_map = HashMap::new();
+        for r in initial_rules {
+            if let Ok(addr) = parse_address(&r.address) {
+                rules_map.insert(addr, r);
+            }
+        }
         let (tx, rx) = watch::channel(addrs);
         let state = Arc::new(Self {
             tokens: RwLock::new(map),
             tokens_watch_tx: tx,
-            paused: AtomicBool::new(paused),
-            min_transfer_amount: RwLock::new(min_transfer_amount),
+            paused: AtomicBool::new(runtime.paused),
+            min_transfer_amount: RwLock::new(runtime.min_transfer_amount),
+            whale_threshold_usd: RwLock::new(runtime.whale_threshold_usd),
+            whale_threshold_amount: RwLock::new(runtime.whale_threshold_amount),
+            notify_types: RwLock::new(runtime.notify_types),
+            daily_report_hours: RwLock::new(runtime.daily_report_hours),
+            address_rules: RwLock::new(rules_map),
         });
         (state, rx)
     }
@@ -74,6 +153,88 @@ impl MonitorState {
 
     pub fn set_min_transfer_amount(&self, amount: String) {
         *self.min_transfer_amount.write().unwrap() = amount;
+    }
+
+    pub fn whale_threshold_usd(&self) -> Option<Decimal> {
+        *self.whale_threshold_usd.read().unwrap()
+    }
+
+    pub fn set_whale_threshold_usd(&self, threshold: Option<Decimal>) {
+        *self.whale_threshold_usd.write().unwrap() = threshold;
+    }
+
+    pub fn whale_threshold_amount(&self) -> Option<String> {
+        self.whale_threshold_amount.read().unwrap().clone()
+    }
+
+    pub fn set_whale_threshold_amount(&self, threshold: Option<String>) {
+        *self.whale_threshold_amount.write().unwrap() = threshold;
+    }
+
+    pub fn notify_types(&self) -> HashSet<String> {
+        self.notify_types.read().unwrap().clone()
+    }
+
+    pub fn set_notify_types(&self, types: HashSet<String>) {
+        *self.notify_types.write().unwrap() = types;
+    }
+
+    pub fn is_type_enabled(&self, t: TransferType) -> bool {
+        self.notify_types.read().unwrap().contains(t.as_str())
+    }
+
+    pub fn daily_report_hours(&self) -> Vec<u8> {
+        self.daily_report_hours.read().unwrap().clone()
+    }
+
+    pub fn set_daily_report_hours(&self, hours: Vec<u8>) {
+        *self.daily_report_hours.write().unwrap() = hours;
+    }
+
+    pub fn get_address_rule(&self, addr: &Address) -> Option<AddressRule> {
+        self.address_rules.read().unwrap().get(addr).cloned()
+    }
+
+    pub fn upsert_address_rule(&self, rule: AddressRule) {
+        if let Ok(addr) = parse_address(&rule.address) {
+            self.address_rules.write().unwrap().insert(addr, rule);
+        }
+    }
+
+    pub fn remove_address_rule(&self, addr: &Address) -> Option<AddressRule> {
+        self.address_rules.write().unwrap().remove(addr)
+    }
+
+    pub fn all_address_rules(&self) -> Vec<AddressRule> {
+        let mut list: Vec<AddressRule> = self
+            .address_rules
+            .read()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| {
+            b.is_watched
+                .cmp(&a.is_watched)
+                .then_with(|| b.is_ignored.cmp(&a.is_ignored))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        list
+    }
+
+    pub fn label_map_lowercase(&self) -> HashMap<String, String> {
+        self.address_rules
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(|r| {
+                r.label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|l| (r.address.clone(), l.to_string()))
+            })
+            .collect()
     }
 
     pub fn get_token(&self, addr: &Address) -> Option<MonitoredToken> {
@@ -199,9 +360,19 @@ impl EventProcessor {
         }
     }
 
-    /// Process a single Transfer log (from either WS or HTTP backfill).
+    /// Process a single Transfer log (from either WS or automatic HTTP reconciler).
     /// Returns `true` if a new event row was inserted into the database.
     pub async fn process_log(&self, log: ParsedTransferLog) -> bool {
+        self.process_log_with_options(log, false).await
+    }
+
+    /// Process a single Transfer log with optional silent mode (`suppress_telegram = true` for
+    /// on-demand historical backfills that should populate DB analytics without flooding Telegram).
+    pub async fn process_log_with_options(
+        &self,
+        log: ParsedTransferLog,
+        suppress_telegram: bool,
+    ) -> bool {
         let tx_hash_hex = format!("{:#x}", log.tx_hash);
         let block_hash_hex = format!("{:#x}", log.block_hash);
 
@@ -243,7 +414,24 @@ impl EventProcessor {
             return false;
         }
 
-        // 5. Evaluate paused & min_transfer_amount using pure U256 integer math
+        // 5. Evaluate address rules (labels / watchlist / ignore-list), paused & min_transfer_amount
+        let from_rule = self.monitor_state.get_address_rule(&log.from);
+        let to_rule = self.monitor_state.get_address_rule(&log.to);
+        let from_label = from_rule
+            .as_ref()
+            .and_then(|r| r.label.clone())
+            .filter(|s| !s.trim().is_empty());
+        let to_label = to_rule
+            .as_ref()
+            .and_then(|r| r.label.clone())
+            .filter(|s| !s.trim().is_empty());
+        let is_watched = from_rule.as_ref().is_some_and(|r| r.is_watched)
+            || to_rule.as_ref().is_some_and(|r| r.is_watched);
+        // Watched wallet always takes precedence over an ignored counterparty
+        let is_ignored = !is_watched
+            && (from_rule.as_ref().is_some_and(|r| r.is_ignored)
+                || to_rule.as_ref().is_some_and(|r| r.is_ignored));
+
         let paused = self.monitor_state.is_paused();
         let effective_min_str = token
             .min_transfer_amount
@@ -253,13 +441,14 @@ impl EventProcessor {
             Ok(min_raw) => log.amount < min_raw,
             Err(_) => false,
         };
-        let should_notify = !paused && !below_min;
+        let pre_eligible = !is_ignored && (is_watched || !below_min);
+        let should_enrich = pre_eligible && (!paused || suppress_telegram);
 
         let amount_formatted = format_token_amount(log.amount, token.decimals);
         let from_checksum = address_checksum(log.from);
         let to_checksum = address_checksum(log.to);
 
-        // 6. Enrich (skip heavy RPC enrichment when filtered out to conserve RPC quota)
+        // 6. Enrich (skip heavy RPC enrichment when ignored/below-min/paused to conserve RPC quota)
         let (
             transfer_type,
             block_timestamp,
@@ -267,7 +456,7 @@ impl EventProcessor {
             from_balance,
             to_balance,
             detect_latency_ms,
-        ) = if should_notify {
+        ) = if should_enrich {
             let enriched = self.enrichment.enrich(&log, &token).await;
             let latency = (log.detected_at_ms - enriched.block_timestamp * 1000).max(0);
             (
@@ -300,14 +489,18 @@ impl EventProcessor {
             (quick_type, ts, None, None, None, latency)
         };
 
-        // 7. Determine whale / large-transfer badge
-        let is_whale_usd = match (usd_value, self.cfg.whale_threshold_usd) {
+        // 7. Apply transfer-type notification filter (watched wallets bypass type filter too)
+        let type_allowed = is_watched || self.monitor_state.is_type_enabled(transfer_type);
+        let should_notify = !suppress_telegram && !paused && pre_eligible && type_allowed;
+
+        // 8. Determine whale / large-transfer badge using live dynamic thresholds
+        let whale_usd_thresh = self.monitor_state.whale_threshold_usd();
+        let whale_amt_thresh = self.monitor_state.whale_threshold_amount();
+        let is_whale_usd = match (usd_value, whale_usd_thresh) {
             (Some(usd), Some(thresh)) => usd >= thresh,
             _ => false,
         };
-        let is_whale_amount = self
-            .cfg
-            .whale_threshold_amount
+        let is_whale_amount = whale_amt_thresh
             .as_deref()
             .and_then(|s| parse_decimal_to_u256(s, token.decimals).ok())
             .map(|thresh| log.amount >= thresh)
@@ -349,8 +542,11 @@ impl EventProcessor {
                 amount_formatted: &amount_formatted,
                 usd_value,
                 is_whale,
+                is_watched,
                 from_checksum: &from_checksum,
                 to_checksum: &to_checksum,
+                from_label: from_label.as_deref(),
+                to_label: to_label.as_deref(),
                 from_balance: from_balance.as_deref(),
                 to_balance: to_balance.as_deref(),
                 block_number: log.block_number,
@@ -360,7 +556,7 @@ impl EventProcessor {
                 is_backfill: log.source == EventSource::HttpBackfill,
             });
             let dedupe_key = format!("transfer:{tx_hash_hex}:{}", log.log_index);
-            let priority = if is_whale {
+            let priority = if is_whale || is_watched {
                 PRIORITY_WHALE_TRANSFER
             } else {
                 PRIORITY_NORMAL_TRANSFER
@@ -401,6 +597,26 @@ impl EventProcessor {
                     })
                     .await;
 
+                // Dual-channel routing: mirror whale / watched-wallet alerts to dedicated WHALE_CHAT_ID
+                if let (true, Some((_, html, _)), Some(whale_chat)) = (
+                    is_whale || is_watched,
+                    notif_payload.as_ref(),
+                    self.cfg.whale_chat_id.as_deref(),
+                ) {
+                    if whale_chat != self.cfg.telegram_chat_id {
+                        let whale_key = format!("whale:{tx_hash_hex}:{}", log.log_index);
+                        let _ = self
+                            .db
+                            .enqueue_notification(
+                                &whale_key,
+                                whale_chat,
+                                html,
+                                PRIORITY_WHALE_CHANNEL,
+                            )
+                            .await;
+                    }
+                }
+
                 if should_notify {
                     self.wake_dispatcher.notify_one();
                 }
@@ -409,11 +625,15 @@ impl EventProcessor {
                 if log.source == EventSource::HttpBackfill {
                     let _ = self.db.increment_stat("http_backfill_events", 1).await;
                 }
-                if below_min {
+                if is_ignored {
+                    let _ = self.db.increment_stat("events_filtered_ignored", 1).await;
+                } else if below_min && !is_watched {
                     let _ = self.db.increment_stat("events_filtered_min", 1).await;
+                } else if !type_allowed {
+                    let _ = self.db.increment_stat("events_filtered_type", 1).await;
                 } else if paused {
                     let _ = self.db.increment_stat("events_filtered_paused", 1).await;
-                } else {
+                } else if should_notify {
                     let _ = self.db.increment_stat("events_notified", 1).await;
                 }
 
@@ -427,6 +647,8 @@ impl EventProcessor {
                     log_index = log.log_index,
                     latency_ms = detect_latency_ms,
                     source = %log.source.as_str(),
+                    watched = is_watched,
+                    whale = is_whale,
                     notified = should_notify,
                     "Recorded BSC token transfer event"
                 );
@@ -461,6 +683,68 @@ impl EventProcessor {
                 false
             }
         }
+    }
+
+    /// Manually scan the last `block_count` BSC blocks (clamped to 1..=10,000) for the specified
+    /// tokens (or all active tokens if empty). Defaults to silent DB capture (`notify = false`)
+    /// so backfilling newly added tokens does not flood Telegram unless requested.
+    pub async fn backfill_blocks(
+        &self,
+        tokens: &[Address],
+        block_count: u64,
+        notify: bool,
+    ) -> Result<BackfillReport> {
+        let clamped = block_count.clamp(1, MAX_MANUAL_BACKFILL_BLOCKS);
+        let targets = if tokens.is_empty() {
+            self.monitor_state.active_addresses()
+        } else {
+            tokens.to_vec()
+        };
+        if targets.is_empty() {
+            bail!("当前没有启用的监控代币，请先使用 /add 添加");
+        }
+
+        let to_block = self.http_pool.get_block_number().await?;
+        self.rpc_state.update_latest_chain_block(to_block);
+        let from_block = to_block.saturating_sub(clamped - 1).max(1);
+
+        let window_size = self.cfg.backfill_chunk_size.saturating_mul(5).max(50);
+        let mut cursor = from_block;
+        let mut scanned_logs = 0usize;
+        let mut inserted_events = 0usize;
+
+        while cursor <= to_block {
+            let window_end = (cursor + window_size - 1).min(to_block);
+            let logs = self
+                .http_pool
+                .get_transfer_logs_range(&targets, cursor, window_end, self.cfg.backfill_chunk_size)
+                .await?;
+            scanned_logs += logs.len();
+            for log in logs {
+                if self.process_log_with_options(log, !notify).await {
+                    inserted_events += 1;
+                }
+            }
+            cursor = window_end + 1;
+        }
+
+        let _ = self.db.increment_stat("http_backfill_runs", 1).await;
+        info!(
+            from_block,
+            to_block,
+            scanned_logs,
+            inserted_events,
+            notify,
+            "Completed manual historical block backfill"
+        );
+        Ok(BackfillReport {
+            from_block,
+            to_block,
+            block_count: to_block.saturating_sub(from_block) + 1,
+            scanned_logs,
+            inserted_events,
+            notify,
+        })
     }
 
     pub async fn handle_removed_event(&self, tx_hash: &str, log_index: i32) {

@@ -2,19 +2,25 @@ use crate::config::Config;
 use crate::db::Database;
 use crate::enrich::EnrichmentService;
 use crate::health::run_active_check;
-use crate::math::{insert_commas, normalize_decimal_string};
-use crate::monitor::MonitorState;
+use crate::math::{format_usd, insert_commas, normalize_decimal_string};
+use crate::monitor::{EventProcessor, MonitorState, MAX_MANUAL_BACKFILL_BLOCKS};
 use crate::rpc::http::HttpRpcPool;
 use crate::rpc::RpcRuntimeState;
 use crate::telegram::formatter::{
     beijing_today_start_utc, build_menu_keyboard, escape_html, format_active_check_report,
-    format_beijing_time, format_help_message, format_recent_transfers, format_stats_message,
-    format_status_message, format_test_preview_alert, format_token_list, format_tokens_info,
+    format_address_rules, format_beijing_time, format_help_message, format_period_summary,
+    format_recent_transfers, format_stats_message, format_status_message,
+    format_test_preview_alert, format_token_list, format_tokens_info,
 };
 use crate::telegram::{TelegramClient, TelegramSendOutcome, TgCallbackQuery, TgMessage};
-use crate::types::{address_key, parse_address};
+use crate::types::{
+    address_checksum, address_key, format_daily_report_hours, format_notify_types_csv,
+    parse_address, parse_daily_report_hours, parse_notify_types, AddressRule,
+};
 use chrono::Utc;
 use moka::future::Cache;
+use rust_decimal::Decimal;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -28,6 +34,7 @@ pub struct CommandHandler {
     tg: Arc<TelegramClient>,
     http_pool: Arc<HttpRpcPool>,
     enrichment: Arc<EnrichmentService>,
+    processor: Arc<EventProcessor>,
     monitor_state: Arc<MonitorState>,
     rpc_state: Arc<RpcRuntimeState>,
     started_at: Instant,
@@ -43,6 +50,7 @@ impl CommandHandler {
         tg: Arc<TelegramClient>,
         http_pool: Arc<HttpRpcPool>,
         enrichment: Arc<EnrichmentService>,
+        processor: Arc<EventProcessor>,
         monitor_state: Arc<MonitorState>,
         rpc_state: Arc<RpcRuntimeState>,
         started_at: Instant,
@@ -58,6 +66,7 @@ impl CommandHandler {
             tg,
             http_pool,
             enrichment,
+            processor,
             monitor_state,
             rpc_state,
             started_at,
@@ -212,6 +221,10 @@ impl CommandHandler {
                 let reply = self.cmd_stats().await;
                 let _ = self.tg.send_html(&chat_id_str, &reply).await;
             }
+            "/summary" => {
+                let reply = self.cmd_summary(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
             "/recent" => {
                 let reply = self.cmd_recent().await;
                 let _ = self.tg.send_html(&chat_id_str, &reply).await;
@@ -222,6 +235,50 @@ impl CommandHandler {
             }
             "/min" => {
                 let reply = self.cmd_min(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/whale" => {
+                let reply = self.cmd_whale(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/types" => {
+                let reply = self.cmd_types(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/report" => {
+                let reply = self.cmd_report(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/labels" => {
+                let reply = self.cmd_labels();
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/label" => {
+                let reply = self.cmd_label(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/unlabel" => {
+                let reply = self.cmd_unlabel(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/watch" => {
+                let reply = self.cmd_watch(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/unwatch" => {
+                let reply = self.cmd_unwatch(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/ignore" => {
+                let reply = self.cmd_ignore(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/unignore" => {
+                let reply = self.cmd_unignore(&args).await;
+                let _ = self.tg.send_html(&chat_id_str, &reply).await;
+            }
+            "/backfill" => {
+                let reply = self.cmd_backfill(&args).await;
                 let _ = self.tg.send_html(&chat_id_str, &reply).await;
             }
             "/add" => {
@@ -284,6 +341,8 @@ impl CommandHandler {
             "cmd:status" => self.cmd_status().await,
             "cmd:test" => self.cmd_test().await,
             "cmd:stats" => self.cmd_stats().await,
+            "cmd:summary" => self.cmd_summary(&["24h"]).await,
+            "cmd:labels" => self.cmd_labels(),
             "cmd:recent" => self.cmd_recent().await,
             "cmd:token" => self.cmd_token().await,
             "cmd:list" => self.cmd_list().await,
@@ -713,6 +772,491 @@ impl CommandHandler {
         match self.db.list_all_tokens().await {
             Ok(tokens) => format_token_list(&tokens),
             Err(e) => format!("❌ 查询代币列表失败：{}", escape_html(&e.to_string())),
+        }
+    }
+
+    async fn cmd_summary(&self, args: &[&str]) -> String {
+        let hours: u32 = match args.first().map(|s| s.trim().to_ascii_lowercase()) {
+            None => 24,
+            Some(ref s) if s == "1h" || s == "1" => 1,
+            Some(ref s) if s == "24h" || s == "24" => 24,
+            Some(ref s) => {
+                let digits = s.trim_end_matches('h');
+                match digits.parse::<u32>() {
+                    Ok(v) if (1..=168).contains(&v) => v,
+                    _ => {
+                        return "❌ 时间范围无效。\n用法：<code>/summary</code>（默认 24h）、<code>/summary 1h</code> 或 <code>/summary 12h</code>（1-168 小时）".to_string();
+                    }
+                }
+            }
+        };
+        let labels = self.monitor_state.label_map_lowercase();
+        match self.db.get_period_summary(hours, &labels).await {
+            Ok(summary) => format_period_summary(&summary, false),
+            Err(e) => format!("❌ 生成资金汇总失败：{}", escape_html(&e.to_string())),
+        }
+    }
+
+    async fn cmd_whale(&self, args: &[&str]) -> String {
+        if args.is_empty() {
+            let usd_str = self
+                .monitor_state
+                .whale_threshold_usd()
+                .map(format_usd)
+                .unwrap_or_else(|| "已关闭".to_string());
+            let amt_str = self
+                .monitor_state
+                .whale_threshold_amount()
+                .unwrap_or_else(|| "已关闭".to_string());
+            let route_str = match &self.cfg.whale_chat_id {
+                Some(cid) => format!("已配置独立推送通道 (<code>{}</code>)", escape_html(cid)),
+                None => "与主群相同（设置 WHALE_CHAT_ID 可启用独立大额通道）".to_string(),
+            };
+            return format!(
+                "🐋 <b>当前大额转账预警阈值</b>\n\n\
+                 USD 估值阈值：<b>{}</b>\n\
+                 代币数量阈值：<b>{}</b>\n\
+                 大额独立通道：{route_str}\n\n\
+                 用法：\n\
+                 • <code>/whale 5000</code> — 设置大额 USD 阈值为 $5,000（<code>/whale 0</code> 关闭）\n\
+                 • <code>/whale amount 100000</code> — 设置大额代币数量阈值（<code>/whale amount 0</code> 关闭）",
+                escape_html(&usd_str),
+                escape_html(&amt_str),
+            );
+        }
+
+        if args[0].eq_ignore_ascii_case("amount") || args[0] == "数量" {
+            let Some(raw) = args.get(1) else {
+                return "❌ 请提供大额代币数量。\n示例：<code>/whale amount 100000</code> 或 <code>/whale amount 0</code>".to_string();
+            };
+            let trimmed = raw.trim();
+            let new_val = if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+                None
+            } else {
+                match normalize_decimal_string(trimmed) {
+                    Ok(n) if n != "0" => Some(n),
+                    Ok(_) => None,
+                    Err(e) => {
+                        return format!("❌ 数量格式无效：{}", escape_html(&e.to_string()));
+                    }
+                }
+            };
+            if let Err(e) = self.db.set_whale_threshold_amount(new_val.as_deref()).await {
+                return format!("❌ 保存大额数量阈值失败：{}", escape_html(&e.to_string()));
+            }
+            self.monitor_state
+                .set_whale_threshold_amount(new_val.clone());
+            return match new_val {
+                Some(v) => format!(
+                    "✅ 已更新大额代币数量阈值为：<b>{}</b>（即时生效）。",
+                    escape_html(&v)
+                ),
+                None => "✅ 已关闭按代币数量触发大额预警。".to_string(),
+            };
+        }
+
+        let trimmed = args[0].trim().trim_start_matches('$');
+        let new_usd = if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            None
+        } else {
+            match Decimal::from_str(trimmed) {
+                Ok(d) if d > Decimal::ZERO => Some(d),
+                Ok(d) if d == Decimal::ZERO => None,
+                _ => {
+                    return "❌ USD 金额格式无效。\n示例：<code>/whale 5000</code> 或 <code>/whale 0</code>".to_string();
+                }
+            }
+        };
+        if let Err(e) = self.db.set_whale_threshold_usd(new_usd).await {
+            return format!("❌ 保存大额 USD 阈值失败：{}", escape_html(&e.to_string()));
+        }
+        self.monitor_state.set_whale_threshold_usd(new_usd);
+        match new_usd {
+            Some(d) => format!(
+                "✅ 已更新大额 USD 阈值为：<b>{}</b>（即时生效）。",
+                escape_html(&format_usd(d))
+            ),
+            None => "✅ 已关闭按 USD 估值触发大额预警。".to_string(),
+        }
+    }
+
+    async fn cmd_types(&self, args: &[&str]) -> String {
+        if args.is_empty() {
+            let cur = self.monitor_state.notify_types();
+            let csv = format_notify_types_csv(&cur);
+            return format!(
+                "🎛 <b>当前启用通知的交易类型</b>\n\n\
+                 已启用：<code>{}</code>\n\n\
+                 用法：\n\
+                 • <code>/types buy,sell</code> — 仅推送买入和卖出\n\
+                 • <code>/types buy,sell,transfer</code> — 推送买卖与普通转账\n\
+                 • <code>/types all</code> — 恢复全部 6 种类型（buy, sell, transfer, mint, burn, unknown）\n\n\
+                 <i>注：⭐ 重点盯盘钱包会自动穿透交易类型过滤。</i>",
+                escape_html(&csv)
+            );
+        }
+
+        let joined = args.join(",");
+        let parsed = match parse_notify_types(&joined) {
+            Ok(s) => s,
+            Err(e) => return format!("❌ {}", escape_html(&e.to_string())),
+        };
+        let csv = format_notify_types_csv(&parsed);
+        if let Err(e) = self.db.set_notify_types(&csv).await {
+            return format!("❌ 保存类型过滤配置失败：{}", escape_html(&e.to_string()));
+        }
+        self.monitor_state.set_notify_types(parsed);
+        format!(
+            "✅ 已更新通知交易类型过滤：<code>{}</code>（即时生效）。",
+            escape_html(&csv)
+        )
+    }
+
+    async fn cmd_report(&self, args: &[&str]) -> String {
+        if args.is_empty() {
+            let hours = self.monitor_state.daily_report_hours();
+            let display = if hours.is_empty() {
+                "已关闭".to_string()
+            } else {
+                hours
+                    .iter()
+                    .map(|h| format!("{h:02}:00"))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            };
+            return format!(
+                "🗞 <b>定时 24h 资金简报（北京时间 UTC+8）</b>\n\n\
+                 当前计划：<b>{}</b>\n\n\
+                 用法：\n\
+                 • <code>/report 09,21</code> — 每天 09:00 与 21:00 推送 24h 简报\n\
+                 • <code>/report 20</code> — 每天 20:00 推送一次\n\
+                 • <code>/report off</code> — 关闭定时简报",
+                escape_html(&display)
+            );
+        }
+
+        let joined = args.join(",");
+        let hours = match parse_daily_report_hours(&joined) {
+            Ok(h) => h,
+            Err(e) => return format!("❌ {}", escape_html(&e.to_string())),
+        };
+        let csv = format_daily_report_hours(&hours);
+        if let Err(e) = self.db.set_daily_report_hours(&csv).await {
+            return format!("❌ 保存定时简报配置失败：{}", escape_html(&e.to_string()));
+        }
+        self.monitor_state.set_daily_report_hours(hours.clone());
+        if hours.is_empty() {
+            "✅ 已关闭定时资金简报。".to_string()
+        } else {
+            let pretty = hours
+                .iter()
+                .map(|h| format!("{h:02}:00"))
+                .collect::<Vec<_>>()
+                .join("、");
+            format!(
+                "✅ 已设置北京时间定时资金简报：<b>{}</b>（即时生效）。",
+                escape_html(&pretty)
+            )
+        }
+    }
+
+    fn cmd_labels(&self) -> String {
+        let rules = self.monitor_state.all_address_rules();
+        format_address_rules(&rules)
+    }
+
+    async fn cmd_label(&self, args: &[&str]) -> String {
+        if args.len() < 2 {
+            return "❌ 用法：<code>/label 0x地址 备注名</code>\n示例：<code>/label 0x1234... 币安热钱包</code>".to_string();
+        }
+        let addr = match parse_address(args[0]) {
+            Ok(a) => a,
+            Err(_) => {
+                return format!("❌ 无效的 BSC 地址：<code>{}</code>", escape_html(args[0]));
+            }
+        };
+        let label = args[1..]
+            .join(" ")
+            .trim()
+            .chars()
+            .take(48)
+            .collect::<String>();
+        if label.is_empty() {
+            return "❌ 备注名不能为空。".to_string();
+        }
+
+        let existing = self.monitor_state.get_address_rule(&addr);
+        let rule = AddressRule {
+            address: address_key(addr),
+            checksum_address: address_checksum(addr),
+            label: Some(label.clone()),
+            is_watched: existing.as_ref().is_some_and(|r| r.is_watched),
+            is_ignored: existing.as_ref().is_some_and(|r| r.is_ignored),
+            updated_at: Utc::now().timestamp(),
+        };
+        if let Err(e) = self.db.upsert_address_rule(&rule).await {
+            return format!("❌ 保存地址标签失败：{}", escape_html(&e.to_string()));
+        }
+        self.monitor_state.upsert_address_rule(rule.clone());
+        format!(
+            "🏷️ 已为地址添加标签：<b>[{}]</b>\n<code>{}</code>",
+            escape_html(&label),
+            escape_html(&rule.checksum_address)
+        )
+    }
+
+    async fn cmd_unlabel(&self, args: &[&str]) -> String {
+        let Some(raw) = args.first() else {
+            return "❌ 用法：<code>/unlabel 0x地址</code>".to_string();
+        };
+        let addr = match parse_address(raw) {
+            Ok(a) => a,
+            Err(_) => return format!("❌ 无效的 BSC 地址：<code>{}</code>", escape_html(raw)),
+        };
+        let key = address_key(addr);
+        let Some(mut existing) = self.monitor_state.get_address_rule(&addr) else {
+            return format!(
+                "ℹ️ 地址 <code>{}</code> 未配置任何标签或规则。",
+                escape_html(&address_checksum(addr))
+            );
+        };
+        existing.label = None;
+        existing.updated_at = Utc::now().timestamp();
+        if !existing.is_watched && !existing.is_ignored {
+            if let Err(e) = self.db.delete_address_rule(&key).await {
+                return format!("❌ 删除标签失败：{}", escape_html(&e.to_string()));
+            }
+            self.monitor_state.remove_address_rule(&addr);
+        } else {
+            if let Err(e) = self.db.upsert_address_rule(&existing).await {
+                return format!("❌ 更新地址规则失败：{}", escape_html(&e.to_string()));
+            }
+            self.monitor_state.upsert_address_rule(existing);
+        }
+        format!(
+            "✅ 已移除地址 <code>{}</code> 的备注标签。",
+            escape_html(&address_checksum(addr))
+        )
+    }
+
+    async fn cmd_watch(&self, args: &[&str]) -> String {
+        let Some(raw) = args.first() else {
+            return "❌ 用法：<code>/watch 0x地址 [可选备注名]</code>\n重点盯盘钱包将无视最低金额与类型过滤，立即触发 ⭐ 强提醒。".to_string();
+        };
+        let addr = match parse_address(raw) {
+            Ok(a) => a,
+            Err(_) => return format!("❌ 无效的 BSC 地址：<code>{}</code>", escape_html(raw)),
+        };
+        let existing = self.monitor_state.get_address_rule(&addr);
+        let new_label = if args.len() > 1 {
+            let joined = args[1..]
+                .join(" ")
+                .trim()
+                .chars()
+                .take(48)
+                .collect::<String>();
+            if joined.is_empty() {
+                existing.and_then(|r| r.label)
+            } else {
+                Some(joined)
+            }
+        } else {
+            existing.and_then(|r| r.label)
+        };
+        let rule = AddressRule {
+            address: address_key(addr),
+            checksum_address: address_checksum(addr),
+            label: new_label.clone(),
+            is_watched: true,
+            is_ignored: false,
+            updated_at: Utc::now().timestamp(),
+        };
+        if let Err(e) = self.db.upsert_address_rule(&rule).await {
+            return format!("❌ 保存重点盯盘规则失败：{}", escape_html(&e.to_string()));
+        }
+        self.monitor_state.upsert_address_rule(rule.clone());
+        let lbl_note = new_label
+            .as_deref()
+            .map(|l| format!(" 🏷️ <b>[{}]</b>", escape_html(l)))
+            .unwrap_or_default();
+        format!(
+            "⭐ <b>已加入重点盯盘钱包</b>{lbl_note}\n<code>{}</code>\n\n该地址任意金额与类型的代币变动都将立即发送强提醒。",
+            escape_html(&rule.checksum_address)
+        )
+    }
+
+    async fn cmd_unwatch(&self, args: &[&str]) -> String {
+        let Some(raw) = args.first() else {
+            return "❌ 用法：<code>/unwatch 0x地址</code>".to_string();
+        };
+        let addr = match parse_address(raw) {
+            Ok(a) => a,
+            Err(_) => return format!("❌ 无效的 BSC 地址：<code>{}</code>", escape_html(raw)),
+        };
+        let key = address_key(addr);
+        let Some(mut existing) = self.monitor_state.get_address_rule(&addr) else {
+            return format!(
+                "ℹ️ 地址 <code>{}</code> 当前不在重点盯盘列表中。",
+                escape_html(&address_checksum(addr))
+            );
+        };
+        existing.is_watched = false;
+        existing.updated_at = Utc::now().timestamp();
+        if existing.label.is_none() && !existing.is_ignored {
+            if let Err(e) = self.db.delete_address_rule(&key).await {
+                return format!("❌ 取消重点盯盘失败：{}", escape_html(&e.to_string()));
+            }
+            self.monitor_state.remove_address_rule(&addr);
+        } else {
+            if let Err(e) = self.db.upsert_address_rule(&existing).await {
+                return format!("❌ 更新地址规则失败：{}", escape_html(&e.to_string()));
+            }
+            self.monitor_state.upsert_address_rule(existing);
+        }
+        format!(
+            "✅ 已取消地址 <code>{}</code> 的重点盯盘。",
+            escape_html(&address_checksum(addr))
+        )
+    }
+
+    async fn cmd_ignore(&self, args: &[&str]) -> String {
+        let Some(raw) = args.first() else {
+            return "❌ 用法：<code>/ignore 0x地址 [可选备注名]</code>\n屏蔽后的地址转账仍会记录入库，但不再发送 Telegram 提醒（若对手方为重点盯盘钱包仍会提醒）。".to_string();
+        };
+        let addr = match parse_address(raw) {
+            Ok(a) => a,
+            Err(_) => return format!("❌ 无效的 BSC 地址：<code>{}</code>", escape_html(raw)),
+        };
+        let existing = self.monitor_state.get_address_rule(&addr);
+        let new_label = if args.len() > 1 {
+            let joined = args[1..]
+                .join(" ")
+                .trim()
+                .chars()
+                .take(48)
+                .collect::<String>();
+            if joined.is_empty() {
+                existing.and_then(|r| r.label)
+            } else {
+                Some(joined)
+            }
+        } else {
+            existing.and_then(|r| r.label)
+        };
+        let rule = AddressRule {
+            address: address_key(addr),
+            checksum_address: address_checksum(addr),
+            label: new_label.clone(),
+            is_watched: false,
+            is_ignored: true,
+            updated_at: Utc::now().timestamp(),
+        };
+        if let Err(e) = self.db.upsert_address_rule(&rule).await {
+            return format!("❌ 保存屏蔽规则失败：{}", escape_html(&e.to_string()));
+        }
+        self.monitor_state.upsert_address_rule(rule.clone());
+        let lbl_note = new_label
+            .as_deref()
+            .map(|l| format!(" 🏷️ <b>[{}]</b>", escape_html(l)))
+            .unwrap_or_default();
+        format!(
+            "🚫 <b>已屏蔽该地址提醒</b>{lbl_note}\n<code>{}</code>",
+            escape_html(&rule.checksum_address)
+        )
+    }
+
+    async fn cmd_unignore(&self, args: &[&str]) -> String {
+        let Some(raw) = args.first() else {
+            return "❌ 用法：<code>/unignore 0x地址</code>".to_string();
+        };
+        let addr = match parse_address(raw) {
+            Ok(a) => a,
+            Err(_) => return format!("❌ 无效的 BSC 地址：<code>{}</code>", escape_html(raw)),
+        };
+        let key = address_key(addr);
+        let Some(mut existing) = self.monitor_state.get_address_rule(&addr) else {
+            return format!(
+                "ℹ️ 地址 <code>{}</code> 当前不在屏蔽列表中。",
+                escape_html(&address_checksum(addr))
+            );
+        };
+        existing.is_ignored = false;
+        existing.updated_at = Utc::now().timestamp();
+        if existing.label.is_none() && !existing.is_watched {
+            if let Err(e) = self.db.delete_address_rule(&key).await {
+                return format!("❌ 取消屏蔽失败：{}", escape_html(&e.to_string()));
+            }
+            self.monitor_state.remove_address_rule(&addr);
+        } else {
+            if let Err(e) = self.db.upsert_address_rule(&existing).await {
+                return format!("❌ 更新地址规则失败：{}", escape_html(&e.to_string()));
+            }
+            self.monitor_state.upsert_address_rule(existing);
+        }
+        format!(
+            "✅ 已恢复地址 <code>{}</code> 的正常提醒。",
+            escape_html(&address_checksum(addr))
+        )
+    }
+
+    async fn cmd_backfill(&self, args: &[&str]) -> String {
+        let mut target_tokens = Vec::new();
+        let mut blocks: u64 = 500;
+        let mut notify = false;
+
+        for arg in args {
+            let trimmed = arg.trim();
+            if trimmed.eq_ignore_ascii_case("notify")
+                || trimmed.eq_ignore_ascii_case("push")
+                || trimmed == "通知"
+            {
+                notify = true;
+            } else if let Ok(addr) = parse_address(trimmed) {
+                if self.monitor_state.get_token(&addr).is_none() {
+                    return format!(
+                        "❌ 代币 <code>{}</code> 当前未启用监控，请先执行 /add 添加。",
+                        escape_html(&address_checksum(addr))
+                    );
+                }
+                target_tokens.push(addr);
+            } else if let Ok(n) = trimmed.parse::<u64>() {
+                if n == 0 || n > MAX_MANUAL_BACKFILL_BLOCKS {
+                    return format!(
+                        "❌ 回溯区块数需在 1 ~ {} 之间。",
+                        insert_commas(&MAX_MANUAL_BACKFILL_BLOCKS.to_string())
+                    );
+                }
+                blocks = n;
+            } else {
+                return "❌ 参数格式无效。\n用法：\n• <code>/backfill 500</code> — 静默回溯最近 500 块（全部代币）\n• <code>/backfill 0x代币合约 1000</code> — 回溯指定代币最近 1,000 块\n• <code>/backfill 200 notify</code> — 回溯并同时推送 Telegram 提醒".to_string();
+            }
+        }
+
+        match self
+            .processor
+            .backfill_blocks(&target_tokens, blocks, notify)
+            .await
+        {
+            Ok(rep) => format!(
+                "⏪ <b>历史区块回溯完成</b>\n\n\
+                 回溯区间：<code>{}</code> → <code>{}</code>（共 {} 块）\n\
+                 扫描日志：<b>{}</b> 条\n\
+                 新增入库：<b>{}</b> 笔（已自动去重）\n\
+                 推送模式：{}\n\
+                 完成时间：{} (UTC+8)",
+                insert_commas(&rep.from_block.to_string()),
+                insert_commas(&rep.to_block.to_string()),
+                insert_commas(&rep.block_count.to_string()),
+                insert_commas(&rep.scanned_logs.to_string()),
+                insert_commas(&rep.inserted_events.to_string()),
+                if rep.notify {
+                    "已推送至 Telegram"
+                } else {
+                    "静默入库（不刷屏，可在网页控制台和 /summary 查看）"
+                },
+                format_beijing_time(Utc::now().timestamp()),
+            ),
+            Err(e) => format!("❌ 历史区块回溯失败：{}", escape_html(&e.to_string())),
         }
     }
 }

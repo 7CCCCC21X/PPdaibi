@@ -31,6 +31,21 @@
           <span id="nav-badge-today" class="nav-pill mono">0</span>
         </button>
 
+        <button id="nav-analytics" class="nav-item" type="button" data-view="analytics" role="tab" aria-selected="false">
+          <span class="nav-item-left">
+            <svg class="icon" viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+            <span>资金汇总</span>
+          </span>
+        </button>
+
+        <button id="nav-addresses" class="nav-item" type="button" data-view="addresses" role="tab" aria-selected="false">
+          <span class="nav-item-left">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
+            <span>地址簿</span>
+          </span>
+          <span id="nav-badge-addresses" class="nav-pill mono">0</span>
+        </button>
+
         <button id="nav-control" class="nav-item" type="button" data-view="control" role="tab" aria-selected="false">
           <span class="nav-item-left">
             <svg class="icon" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
@@ -155,7 +170,7 @@
           </div>
 
           <div class="filter-bar">
-            <input id="filter-search" class="input mono" type="search" placeholder="按 / 聚焦搜索：交易哈希、转出地址、接收地址或代币..." />
+            <input id="filter-search" class="input mono" type="search" placeholder="按 / 聚焦搜索：交易哈希、地址、标签备注或代币..." />
             <select id="filter-token" class="select" aria-label="按代币筛选">
               <option value="">全部监控代币</option>
             </select>
@@ -198,7 +213,126 @@
         </div>
       </section>
 
-      <!-- VIEW 2: Control & Monitored Tokens -->
+      <!-- VIEW 2: Flow Summary Analytics -->
+      <section id="view-analytics" class="view-section" aria-label="资金汇总分析">
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">链上买卖资金汇总与活跃地址排行</h2>
+              <div id="summary-meta" class="panel-sub">精确 Decimal 估值聚合 · 自动关联地址簿备注标签</div>
+            </div>
+            <div class="inline-row">
+              <div class="seg-control" role="group" aria-label="统计周期">
+                <button class="seg-btn" type="button" data-summary-hours="1">近 1 小时</button>
+                <button class="seg-btn active" type="button" data-summary-hours="24">近 24 小时</button>
+              </div>
+              <button id="btn-refresh-summary" class="btn btn-sm" type="button">刷新统计</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="summary-grid">
+              <div class="summary-card">
+                <div class="summary-label">捕获有效转账 / 大额</div>
+                <div id="sum-total-events" class="summary-val mono">-</div>
+                <div id="sum-whales" class="summary-sub mono">大额 - 笔</div>
+              </div>
+              <div class="summary-card">
+                <div class="summary-label" style="color:#34d399;">买入笔数与估算总额</div>
+                <div id="sum-buy-usd" class="summary-val mono" style="color:#34d399;">-</div>
+                <div id="sum-buy-cnt" class="summary-sub mono">- 笔买入</div>
+              </div>
+              <div class="summary-card">
+                <div class="summary-label" style="color:#fda4af;">卖出笔数与估算总额</div>
+                <div id="sum-sell-usd" class="summary-val mono" style="color:#fda4af;">-</div>
+                <div id="sum-sell-cnt" class="summary-sub mono">- 笔卖出</div>
+              </div>
+              <div class="summary-card">
+                <div class="summary-label">周期估算总成交额</div>
+                <div id="sum-total-usd" class="summary-val mono">-</div>
+                <div id="sum-other-cnt" class="summary-sub mono">转账 - · 铸造 - · 销毁 -</div>
+              </div>
+            </div>
+
+            <div class="two-col" style="margin-top:18px;grid-template-columns:repeat(2,minmax(0,1fr));">
+              <div class="sub-box">
+                <div class="sub-box-head">
+                  <span>Top 5 活跃转出地址 (Senders)</span>
+                  <span class="mono" style="font-size:11px;color:var(--text-muted);">按估算总额与笔数排序</span>
+                </div>
+                <div id="top-senders-list" class="rank-list">
+                  <div class="empty-state" style="padding:20px;">加载中...</div>
+                </div>
+              </div>
+              <div class="sub-box">
+                <div class="sub-box-head">
+                  <span>Top 5 活跃接收地址 (Receivers)</span>
+                  <span class="mono" style="font-size:11px;color:var(--text-muted);">按估算总额与笔数排序</span>
+                </div>
+                <div id="top-receivers-list" class="rank-list">
+                  <div class="empty-state" style="padding:20px;">加载中...</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: Address Book (Labels / Watchlist / Ignore List) -->
+      <section id="view-addresses" class="view-section" aria-label="地址簿与重点盯盘">
+        <div class="two-col">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">添加 / 编辑地址规则</h2>
+                <div class="panel-sub">与 TG `/label` `/watch` `/ignore` 实时同步</div>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="field-group" style="margin-top:0;">
+                <label class="field-label" for="input-addr-address">BSC 钱包或合约地址</label>
+                <input id="input-addr-address" class="input mono" type="text" placeholder="0x 开头的 42 位地址..." />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="input-addr-label">备注标签（显示在 TG 提醒与网页列表）</label>
+                <input id="input-addr-label" class="input" type="text" maxlength="48" placeholder="例如：币安热钱包、做市商、项目方国库..." />
+              </div>
+              <div class="field-group">
+                <span class="field-label">规则类型</span>
+                <div class="mode-picker" id="addr-mode-picker">
+                  <button class="btn btn-sm mode-btn active" type="button" data-mode="label">仅备注标签</button>
+                  <button class="btn btn-sm mode-btn" type="button" data-mode="watch">重点盯盘（穿透阈值）</button>
+                  <button class="btn btn-sm mode-btn" type="button" data-mode="ignore">屏蔽提醒（静默入库）</button>
+                </div>
+              </div>
+              <div style="margin-top:16px;display:flex;gap:8px;">
+                <button id="btn-save-address" class="btn btn-primary" type="button">保存地址规则</button>
+                <button id="btn-reset-address-form" class="btn btn-ghost" type="button">清空表单</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">已配置地址簿</h2>
+                <div id="addr-summary-text" class="panel-sub mono">加载中...</div>
+              </div>
+              <div class="seg-control" role="group" aria-label="筛选地址规则">
+                <button class="seg-btn active" type="button" data-addr-filter="all">全部</button>
+                <button class="seg-btn" type="button" data-addr-filter="watched">重点盯盘</button>
+                <button class="seg-btn" type="button" data-addr-filter="ignored">已屏蔽</button>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div id="address-rules-list" class="rule-list">
+                <div class="empty-state" style="padding:24px;">暂无配置的地址规则</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: Control & Monitored Tokens -->
       <section id="view-control" class="view-section" aria-label="监控与控制">
         <div id="auth-notice" class="auth-banner" style="display:none;">
           <span id="auth-notice-text">请先解锁控制权限以修改机器人配置</span>
@@ -209,7 +343,7 @@
           <!-- Left: Bot Controls -->
           <div class="panel">
             <div class="panel-header">
-              <h2 class="panel-title">运行控制与阈值</h2>
+              <h2 class="panel-title">运行控制与过滤策略</h2>
               <span class="panel-sub">实时持久化生效</span>
             </div>
             <div class="panel-body">
@@ -237,6 +371,56 @@
 
               <div class="divider"></div>
 
+              <div class="field-group" style="margin-top:0;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+                  <label class="field-label" for="input-whale-usd" style="margin:0;">大额预警阈值（USD / 代币数量，填 0 关闭）</label>
+                  <span id="whale-channel-badge" class="badge badge-unknown">主群推送</span>
+                </div>
+                <div class="inline-row">
+                  <input id="input-whale-usd" class="input mono" type="text" placeholder="USD 阈值，如 10000" aria-label="大额 USD 阈值" />
+                  <input id="input-whale-amount" class="input mono" type="text" placeholder="代币数量阈值（可选）" aria-label="大额代币数量阈值" />
+                  <button id="btn-save-whale" class="btn btn-primary" type="button">保存</button>
+                </div>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="field-group" style="margin-top:0;">
+                <label class="field-label">推送交易类型过滤（重点盯盘钱包不受限制）</label>
+                <div id="notify-type-chips" class="type-chip-grid">
+                  <button class="type-chip active" type="button" data-notify-type="buy">买入</button>
+                  <button class="type-chip active" type="button" data-notify-type="sell">卖出</button>
+                  <button class="type-chip active" type="button" data-notify-type="transfer">普通转账</button>
+                  <button class="type-chip active" type="button" data-notify-type="mint">铸造</button>
+                  <button class="type-chip active" type="button" data-notify-type="burn">销毁</button>
+                  <button class="type-chip active" type="button" data-notify-type="unknown">未知</button>
+                </div>
+                <div class="preset-row" style="justify-content:space-between;align-items:center;">
+                  <div class="inline-row">
+                    <button id="btn-types-all" class="btn btn-sm btn-ghost" type="button">全选</button>
+                    <button id="btn-types-dex" class="btn btn-sm btn-ghost" type="button">仅买卖</button>
+                  </div>
+                  <button id="btn-save-types" class="btn btn-primary btn-sm" type="button">保存类型过滤</button>
+                </div>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="field-group" style="margin-top:0;">
+                <label class="field-label" for="input-report-hours">定时 24h 资金简报（北京时间整点 0-23，逗号分隔，留空或 off 关闭）</label>
+                <div class="inline-row">
+                  <input id="input-report-hours" class="input mono" type="text" placeholder="例如 09,21 或 off" />
+                  <button id="btn-save-report" class="btn btn-primary" type="button">保存</button>
+                </div>
+                <div class="preset-row">
+                  <button class="btn btn-sm btn-ghost preset-report" data-hours="off" type="button">关闭</button>
+                  <button class="btn btn-sm btn-ghost preset-report" data-hours="09,21" type="button">早晚 (09,21)</button>
+                  <button class="btn btn-sm btn-ghost preset-report" data-hours="20" type="button">每晚 20:00</button>
+                </div>
+              </div>
+
+              <div class="divider"></div>
+
               <div class="control-switch-box">
                 <div>
                   <div class="switch-title">Telegram 推送链路实测</div>
@@ -254,6 +438,7 @@
                 <h2 class="panel-title">监控代币管理</h2>
                 <div class="panel-sub">增删后自动热更新 WebSocket 订阅，与 TG `/add` `/remove` 完全同步</div>
               </div>
+              <button id="btn-backfill-all" class="btn btn-sm" type="button" title="静默补查最近 500 个 BSC 区块并写入数据库">回溯最近 500 块</button>
             </div>
             <div class="panel-body">
               <label class="field-label" for="input-add-token">添加新的 BSC ERC-20 代币合约地址</label>
@@ -270,7 +455,7 @@
         </div>
       </section>
 
-      <!-- VIEW 3: Health, RPC Nodes & Dead Letters -->
+      <!-- VIEW 5: Health, RPC Nodes & Dead Letters -->
       <section id="view-health" class="view-section" aria-label="健康与节点诊断">
         <div class="panel">
           <div class="panel-header">
@@ -304,7 +489,10 @@
                 <h2 class="panel-title">失败队列（死信排查）</h2>
                 <div class="panel-sub">永久失败或耗尽重试的消息均保留在此，绝不静默丢弃</div>
               </div>
-              <button id="btn-retry-dead" class="btn btn-sm" type="button">一键全部重发</button>
+              <div class="inline-row">
+                <button id="btn-retry-dead" class="btn btn-sm" type="button">一键全部重发</button>
+                <button id="btn-clear-dead" class="btn btn-sm btn-danger" type="button">清空死信</button>
+              </div>
             </div>
             <div class="panel-body">
               <div id="dead-letter-list" class="dead-list">
@@ -332,7 +520,7 @@
   <div id="auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
     <div class="modal-dialog">
       <h3 id="auth-modal-title" class="modal-title">解锁网页控制权限</h3>
-      <p class="modal-desc">输入你在 Railway Variables 中配置的 <code class="mono">WEB_ADMIN_TOKEN</code>，即可在网页上暂停/恢复提醒、调整阈值、增删代币与重发失败队列。</p>
+      <p class="modal-desc">输入你在 Railway Variables 中配置的 <code class="mono">WEB_ADMIN_TOKEN</code>，即可在网页上暂停/恢复提醒、调整阈值、管理地址簿、回溯区块与重发失败队列。</p>
       <input id="input-admin-token" class="input mono" type="password" placeholder="输入 WEB_ADMIN_TOKEN" autocomplete="current-password" />
       <div class="modal-footer">
         <button id="btn-modal-cancel" class="btn btn-ghost" type="button">取消</button>
@@ -350,6 +538,28 @@
       <div class="modal-footer">
         <button id="btn-token-min-cancel" class="btn btn-ghost" type="button">取消</button>
         <button id="btn-token-min-save" class="btn btn-primary" type="button">保存阈值</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Address Label / Watch / Ignore Quick Modal -->
+  <div id="address-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="addr-modal-title">
+    <div class="modal-dialog">
+      <h3 id="addr-modal-title" class="modal-title">设置地址标签与规则</h3>
+      <p id="addr-modal-address" class="modal-desc mono" style="word-break:break-all;font-size:12px;"></p>
+      <label class="field-label" for="input-modal-addr-label">备注名称（可选，最多 48 字）</label>
+      <input id="input-modal-addr-label" class="input" type="text" maxlength="48" placeholder="例如：币安热钱包、重点巨鲸..." />
+      <div class="field-group">
+        <span class="field-label">提醒策略</span>
+        <div class="mode-picker" id="modal-addr-mode-picker">
+          <button class="btn btn-sm mode-btn active" type="button" data-modal-mode="label">仅备注</button>
+          <button class="btn btn-sm mode-btn" type="button" data-modal-mode="watch">重点盯盘</button>
+          <button class="btn btn-sm mode-btn" type="button" data-modal-mode="ignore">屏蔽提醒</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-addr-modal-cancel" class="btn btn-ghost" type="button">取消</button>
+        <button id="btn-addr-modal-save" class="btn btn-primary" type="button">保存规则</button>
       </div>
     </div>
   </div>
