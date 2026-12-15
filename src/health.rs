@@ -429,7 +429,7 @@ pub async fn run_active_check(
 
     let paused = monitor_state.is_paused();
     if paused {
-        issues.push("通知当前处于暂停状态，发送 /resume 可恢复推送".to_string());
+        issues.push("监控与推送已手动停止，发送 /resume 或在网页端可随时恢复".to_string());
     }
 
     // 6. Queue counts & smart Telegram Chat ID diagnosis

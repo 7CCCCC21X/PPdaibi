@@ -1,4 +1,5 @@
 use crate::db::Database;
+use crate::monitor::MonitorState;
 use crate::telegram::{TelegramClient, TelegramSendOutcome};
 use chrono::Utc;
 use std::collections::HashMap;
@@ -16,6 +17,7 @@ const MAX_CHAT_BACKOFF_SECS: u64 = 300;
 pub struct NotificationDispatcher {
     db: Database,
     tg: Arc<TelegramClient>,
+    monitor_state: Arc<MonitorState>,
     wake_notify: Arc<Notify>,
     min_interval: Duration,
     max_retry_attempts: i32,
@@ -24,9 +26,11 @@ pub struct NotificationDispatcher {
 }
 
 impl NotificationDispatcher {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Database,
         tg: Arc<TelegramClient>,
+        monitor_state: Arc<MonitorState>,
         wake_notify: Arc<Notify>,
         min_interval_ms: u64,
         max_retry_attempts: i32,
@@ -36,6 +40,7 @@ impl NotificationDispatcher {
         Self {
             db,
             tg,
+            monitor_state,
             wake_notify,
             min_interval: Duration::from_millis(min_interval_ms),
             max_retry_attempts,
@@ -52,7 +57,7 @@ impl NotificationDispatcher {
             "Notification outbox dispatcher started"
         );
 
-        // Immediately recover any leases left in 'sending' from a previous crash/redeploy
+        // Immediately recover (or drop when stopped) any leases left in 'sending' from a previous crash/redeploy
         self.recover_leases().await;
 
         let mut last_sent_at: Option<Instant> = None;
@@ -85,6 +90,20 @@ impl NotificationDispatcher {
                 last_prune = Instant::now();
             }
 
+            // Hard gate: never claim or send queued notifications while monitoring is stopped/paused
+            if self.monitor_state.is_paused() {
+                tokio::select! {
+                    _ = self.wake_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = self.shutdown_rx.changed() => {
+                        if *self.shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
             // Drop expired per-chat 429 cooldowns
             let now_inst = Instant::now();
             chat_backoff_until.retain(|_, until| *until > now_inst);
@@ -97,6 +116,10 @@ impl NotificationDispatcher {
                 {
                     break;
                 }
+            }
+
+            if self.monitor_state.is_paused() {
+                continue;
             }
 
             let now_secs = Utc::now().timestamp();
@@ -127,6 +150,17 @@ impl NotificationDispatcher {
                     continue;
                 }
             };
+
+            // Double-check pause state right after claiming so /stop takes effect immediately
+            if self.monitor_state.is_paused() {
+                let _ = self.db.cancel_sending_notification(item.id).await;
+                debug!(
+                    id = item.id,
+                    dedupe_key = %item.dedupe_key,
+                    "Cancelled claimed notification because monitoring is stopped"
+                );
+                continue;
+            }
 
             // Respect per-chat 429 Retry-After without blocking notifications to other chat_ids
             if let Some(&until) = chat_backoff_until.get(&item.chat_id) {
@@ -167,6 +201,10 @@ impl NotificationDispatcher {
                     retry_after_secs,
                     description,
                 } => {
+                    if self.monitor_state.is_paused() {
+                        let _ = self.db.cancel_sending_notification(item.id).await;
+                        continue;
+                    }
                     let wait_secs = retry_after_secs
                         .clamp(1, MAX_CHAT_BACKOFF_SECS)
                         .saturating_add(1);
@@ -212,6 +250,10 @@ impl NotificationDispatcher {
                     let _ = self.db.increment_stat("notifications_dead_letter", 1).await;
                 }
                 TelegramSendOutcome::RetryableError(err) => {
+                    if self.monitor_state.is_paused() {
+                        let _ = self.db.cancel_sending_notification(item.id).await;
+                        continue;
+                    }
                     let _ = self.db.increment_stat("notifications_failed", 1).await;
                     if item.attempt_count >= self.max_retry_attempts {
                         error!(
@@ -246,6 +288,10 @@ impl NotificationDispatcher {
                     }
                 }
                 TelegramSendOutcome::AmbiguousTransportError(err) => {
+                    if self.monitor_state.is_paused() {
+                        let _ = self.db.cancel_sending_notification(item.id).await;
+                        continue;
+                    }
                     let _ = self.db.increment_stat("notifications_failed", 1).await;
                     if self.retry_on_ambiguous && item.attempt_count < self.max_retry_attempts {
                         let backoff_secs = compute_backoff_secs(item.attempt_count).max(5);
@@ -285,6 +331,21 @@ impl NotificationDispatcher {
 
     async fn recover_leases(&self) {
         let now = Utc::now().timestamp();
+        if self.monitor_state.is_paused() {
+            match self.db.clear_expired_sending_leases(now).await {
+                Ok(n) if n > 0 => {
+                    info!(
+                        cleared = n,
+                        "Dropped expired sending notification leases while monitoring is stopped"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    error!(error = %e, "Error clearing expired sending leases while stopped");
+                }
+            }
+            return;
+        }
         match self
             .db
             .recover_expired_leases(now, self.max_retry_attempts, self.retry_on_ambiguous)

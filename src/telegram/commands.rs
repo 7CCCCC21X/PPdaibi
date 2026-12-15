@@ -26,7 +26,7 @@ use serde_json::Value;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Notify, Semaphore};
 use tracing::{debug, info, warn};
 
 const POLL_TIMEOUT_SECS: u64 = 25;
@@ -41,6 +41,7 @@ pub struct CommandHandler {
     processor: Arc<EventProcessor>,
     monitor_state: Arc<MonitorState>,
     rpc_state: Arc<RpcRuntimeState>,
+    wake_dispatcher: Arc<Notify>,
     started_at: Instant,
     unauth_reply_cache: Cache<i64, ()>,
     bot_username: RwLock<Option<String>>,
@@ -58,6 +59,7 @@ impl CommandHandler {
         processor: Arc<EventProcessor>,
         monitor_state: Arc<MonitorState>,
         rpc_state: Arc<RpcRuntimeState>,
+        wake_dispatcher: Arc<Notify>,
         started_at: Instant,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Self {
@@ -74,6 +76,7 @@ impl CommandHandler {
             processor,
             monitor_state,
             rpc_state,
+            wake_dispatcher,
             started_at,
             unauth_reply_cache,
             bot_username: RwLock::new(None),
@@ -309,13 +312,15 @@ impl CommandHandler {
                 let reply = self.cmd_status().await;
                 self.send_reply(&chat_id_str, &reply, None).await;
             }
-            "/pause" => {
-                let reply = self.cmd_pause().await;
-                self.send_reply(&chat_id_str, &reply, None).await;
+            "/stop" | "/pause" | "/off" => {
+                let reply = self.cmd_stop_monitoring().await;
+                let kb = build_menu_keyboard(self.monitor_state.is_paused());
+                self.send_reply(&chat_id_str, &reply, Some(kb)).await;
             }
-            "/resume" => {
+            "/resume" | "/on" => {
                 let reply = self.cmd_resume().await;
-                self.send_reply(&chat_id_str, &reply, None).await;
+                let kb = build_menu_keyboard(self.monitor_state.is_paused());
+                self.send_reply(&chat_id_str, &reply, Some(kb)).await;
             }
             "/stats" => {
                 let reply = self.cmd_stats().await;
@@ -445,14 +450,14 @@ impl CommandHandler {
             "cmd:recent" => self.cmd_recent().await,
             "cmd:token" => self.cmd_token().await,
             "cmd:list" => self.cmd_list().await,
-            "cmd:pause" => self.cmd_pause().await,
+            "cmd:stop" | "cmd:pause" => self.cmd_stop_monitoring().await,
             "cmd:resume" => self.cmd_resume().await,
             "cmd:min0" => self.cmd_min(&["0"]).await,
             "cmd:help" => format_help_message(),
             _ => return,
         };
 
-        let kb = if matches!(data, "cmd:pause" | "cmd:resume") {
+        let kb = if matches!(data, "cmd:stop" | "cmd:pause" | "cmd:resume") {
             Some(build_menu_keyboard(self.monitor_state.is_paused()))
         } else {
             None
@@ -514,9 +519,9 @@ impl CommandHandler {
              通知目标 ID：<code>{}</code>\n\n\
              点击下方快捷菜单按钮，或使用输入框左侧 <b>☰ 菜单</b> 快捷调用指令。",
             if paused {
-                "⏸ 通知已暂停"
+                "🛑 已停止监控"
             } else {
-                "🟢 运行中"
+                "🟢 监控运行中"
             },
             tokens.len(),
             escape_html(&min_amount),
@@ -690,20 +695,73 @@ impl CommandHandler {
         )
     }
 
-    async fn cmd_pause(&self) -> String {
+    /// One-click thorough stop: persist stopped state, unsubscribe WS Transfer logs,
+    /// silence processor/reconciler/dispatcher/alerts/digest, and purge pending outbox queue.
+    async fn cmd_stop_monitoring(&self) -> String {
         if let Err(e) = self.db.set_paused(true).await {
-            return format!("❌ 暂停失败（数据库错误）：{}", escape_html(&e.to_string()));
+            return format!(
+                "❌ 停止监控失败（数据库错误）：{}",
+                escape_html(&e.to_string())
+            );
         }
         self.monitor_state.set_paused(true);
-        "⏸ <b>已暂停转账提醒通知</b>\n\n链上同步和事件记录仍在后台正常运行，发送 /resume 可随时恢复提醒。".to_string()
+        let cleared = self.db.clear_pending_notifications().await.unwrap_or(0);
+        info!(
+            cleared_pending = cleared,
+            "Stopped all monitoring & notifications via Telegram command"
+        );
+        format!(
+            "🛑 <b>已一键停止全部监控与推送</b>\n\n\
+             • WebSocket 实时订阅与链上扫块已停止\n\
+             • 已清空待发送队列：<b>{cleared}</b> 条（不会再补发残留消息）\n\
+             • 已静音转账提醒、区块重组、系统异常告警、定时简报与重启通知\n\
+             • 停止状态已持久化保存，服务重启后也不会自动恢复发消息\n\n\
+             发送 /resume 或点击下方按钮可随时恢复实时监控。"
+        )
     }
 
     async fn cmd_resume(&self) -> String {
+        // Advance block cursor to the current BSC tip BEFORE resuming so we never blast
+        // historical transfers that occurred while monitoring was stopped.
+        let tip = match self.http_pool.get_block_number().await {
+            Ok(b) => {
+                self.rpc_state.update_latest_chain_block(b);
+                Some(b)
+            }
+            Err(_) => {
+                let cached = self.rpc_state.latest_chain_block();
+                (cached > 0).then_some(cached)
+            }
+        };
+        if let Some(latest) = tip {
+            if self.db.advance_last_processed_block(latest).await.is_ok() {
+                self.rpc_state.set_last_processed_block(latest);
+            }
+        }
+
         if let Err(e) = self.db.set_paused(false).await {
-            return format!("❌ 恢复失败（数据库错误）：{}", escape_html(&e.to_string()));
+            return format!(
+                "❌ 恢复监控失败（数据库错误）：{}",
+                escape_html(&e.to_string())
+            );
         }
         self.monitor_state.set_paused(false);
-        "▶️ <b>已恢复转账提醒通知</b>\n\n所有符合条件的实时转账将立即推送提醒。".to_string()
+        self.wake_dispatcher.notify_one();
+        let active_cnt = self.monitor_state.active_tokens().len();
+        info!(
+            active_tokens = active_cnt,
+            "Resumed monitoring & notifications via Telegram command"
+        );
+        if active_cnt == 0 {
+            "▶️ <b>已恢复监控开关</b>\n\n⚠️ 当前没有启用的监控代币，请发送 <code>/add 0x合约地址</code> 添加后即可接收实时推送。".to_string()
+        } else {
+            format!(
+                "▶️ <b>已恢复实时监控与推送</b>\n\n\
+                 • 已重新订阅 <b>{active_cnt}</b> 个代币的链上转账\n\
+                 • 已从当前最新区块起监听（不补发停机期间的历史刷屏）\n\
+                 • 发送 /stop 可随时一键彻底停止。"
+            )
+        }
     }
 
     async fn cmd_stats(&self) -> String {

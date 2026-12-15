@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::db::Database;
+use crate::monitor::MonitorState;
 use crate::rpc::http::HttpRpcPool;
 use crate::rpc::RpcRuntimeState;
 use crate::telegram::formatter::{escape_html, format_beijing_time};
@@ -50,6 +51,7 @@ struct AlertState {
 pub struct AlertManager {
     db: Database,
     tg: Arc<TelegramClient>,
+    monitor_state: Arc<MonitorState>,
     chat_id: String,
     wake_notify: Arc<Notify>,
     cooldown: Duration,
@@ -60,6 +62,7 @@ impl AlertManager {
     pub fn new(
         db: Database,
         tg: Arc<TelegramClient>,
+        monitor_state: Arc<MonitorState>,
         chat_id: String,
         wake_notify: Arc<Notify>,
         cooldown_secs: u64,
@@ -67,6 +70,7 @@ impl AlertManager {
         Arc::new(Self {
             db,
             tg,
+            monitor_state,
             chat_id,
             wake_notify,
             cooldown: Duration::from_secs(cooldown_secs),
@@ -78,8 +82,17 @@ impl AlertManager {
         })
     }
 
+    /// Suppress all operational anomaly/recovery alerts when monitoring is explicitly stopped/paused
+    /// or when all monitored tokens have been disabled.
+    fn is_silenced(&self) -> bool {
+        self.monitor_state.is_paused() || self.monitor_state.active_addresses().is_empty()
+    }
+
     /// Report an anomaly. Rate-limited per `AlertKind` to avoid alert storms.
     pub async fn report_anomaly(&self, kind: AlertKind, detail: &str) {
+        if self.is_silenced() {
+            return;
+        }
         let should_send = {
             let mut st = self.state.lock().unwrap();
             let now = Instant::now();
@@ -127,6 +140,10 @@ impl AlertManager {
 
     /// Mark an anomaly as resolved; sends a recovery notice only if the fault was actually notified.
     pub async fn report_recovered(&self, kind: AlertKind, detail: &str) {
+        if self.is_silenced() {
+            self.state.lock().unwrap().active_faults.remove(&kind);
+            return;
+        }
         let fault_duration = {
             let mut st = self.state.lock().unwrap();
             let Some(fault) = st.active_faults.get(&kind) else {
@@ -221,6 +238,11 @@ impl AlertManager {
                         break;
                     }
                 }
+            }
+
+            if self.is_silenced() {
+                self.state.lock().unwrap().active_faults.clear();
+                continue;
             }
 
             // 1. Database health

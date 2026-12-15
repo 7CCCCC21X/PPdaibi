@@ -11,6 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
@@ -139,6 +140,7 @@ impl WsSubscriber {
 
         // Track pending subscribe request IDs -> kind
         let mut pending_logs_req_id: Option<u64> = None;
+        let mut stale_logs_req_ids: HashSet<u64> = HashSet::new();
         let mut logs_sub_id: Option<String> = None;
         let mut heads_sub_id: Option<String> = None;
 
@@ -196,6 +198,9 @@ impl WsSubscriber {
                 Ok(()) = self.tokens_rx.changed() => {
                     let updated_tokens = self.tokens_rx.borrow_and_update().clone();
                     info!(token_count = updated_tokens.len(), "Monitored token list changed; refreshing WebSocket logs subscription");
+                    if let Some(old_req) = pending_logs_req_id.take() {
+                        stale_logs_req_ids.insert(old_req);
+                    }
                     if let Some(old_id) = logs_sub_id.take() {
                         let req_id = next_req_id;
                         next_req_id += 1;
@@ -239,6 +244,10 @@ impl WsSubscriber {
                                 Ok(val) => {
                                     if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
                                         if let Some(err) = val.get("error") {
+                                            if stale_logs_req_ids.remove(&id) {
+                                                debug!(endpoint = %redacted, id, error = %err, "Ignoring error for stale WS logs subscription");
+                                                continue;
+                                            }
                                             if Some(id) == pending_logs_req_id {
                                                 return Err(anyhow!("logs eth_subscribe rejected: {err}"));
                                             }
@@ -246,6 +255,21 @@ impl WsSubscriber {
                                             continue;
                                         }
                                         if let Some(sub_id) = val.get("result").and_then(|v| v.as_str()) {
+                                            if stale_logs_req_ids.remove(&id) {
+                                                let unsub_req = next_req_id;
+                                                next_req_id += 1;
+                                                let unsub = json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": unsub_req,
+                                                    "method": "eth_unsubscribe",
+                                                    "params": [sub_id]
+                                                });
+                                                if let Err(e) = write.send(Message::Text(unsub.to_string().into())).await {
+                                                    return Ok(SessionExit::Disconnected(format!("stale unsubscribe write error: {e}")));
+                                                }
+                                                debug!(endpoint = %redacted, sub_id, "Unsubscribed late-arriving stale WS logs subscription");
+                                                continue;
+                                            }
                                             if Some(id) == pending_logs_req_id {
                                                 logs_sub_id = Some(sub_id.to_string());
                                                 pending_logs_req_id = None;

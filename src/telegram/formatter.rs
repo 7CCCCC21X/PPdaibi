@@ -239,7 +239,7 @@ pub fn format_startup_message(
         "首次启动（从最新区块开始）"
     };
     let notify_state = if paused {
-        "⏸ 已暂停（来自持久化配置）"
+        "🛑 已停止（来自持久化配置）"
     } else {
         "✅ 已开启"
     };
@@ -329,7 +329,7 @@ pub fn format_status_message(
          最近一次转账：{last_ev}\n\
          查询时间：{} (UTC+8)",
         if paused {
-            "⏸ 通知已暂停（链上同步中）"
+            "🛑 已停止监控与全部推送（发送 /resume 恢复）"
         } else {
             "🟢 正常运行中"
         },
@@ -502,6 +502,10 @@ pub fn format_token_list(tokens: &[MonitoredToken]) -> String {
 
 pub fn format_help_message() -> String {
     "🤖 <b>BSC 代币转账监控机器人指令帮助</b>\n\n\
+     <b>🛑 监控总开关</b>\n\
+     /stop — 一键彻底停止全部监控与推送（清空待发队列、取消链上订阅、静音告警/简报/重启通知）\n\
+     /resume — 一键恢复实时监控与推送（从当前最新区块起监听，不补发停机期间刷屏）\n\
+     /pause — 停止监控与推送（与 /stop 相同）\n\n\
      <b>📊 状态与巡检</b>\n\
      /menu — 打开快捷操作菜单面板\n\
      /check — 实时检测全链路健康状态（不发测试消息）\n\
@@ -519,7 +523,6 @@ pub fn format_help_message() -> String {
      /remove 合约地址 — 删除（停用）监控代币\n\
      /backfill [块数|代币 块数] [notify] — 手动补查历史区块（默认静默入库，上限 10,000 块）\n\n\
      <b>⚙️ 阈值、过滤与定时简报</b>\n\
-     /pause / /resume — 暂停或恢复转账提醒\n\
      /min 1000 或 /min 0 — 设置全局/单代币最低提醒数量\n\
      /whale 5000 或 /whale amount 100000 — 热修改大额 USD/数量阈值（0 关闭）\n\
      /types [buy,sell,...|all] — 设置推送的交易类型过滤\n\
@@ -537,13 +540,16 @@ pub fn format_help_message() -> String {
 /// Build the interactive inline keyboard menu shown by `/menu` and `/start`.
 pub fn build_menu_keyboard(paused: bool) -> serde_json::Value {
     let toggle_btn = if paused {
-        serde_json::json!({ "text": "▶️ 恢复通知", "callback_data": "cmd:resume" })
+        serde_json::json!({ "text": "▶️ 一键恢复监控", "callback_data": "cmd:resume" })
     } else {
-        serde_json::json!({ "text": "⏸ 暂停通知", "callback_data": "cmd:pause" })
+        serde_json::json!({ "text": "🛑 一键停止监控", "callback_data": "cmd:stop" })
     };
 
     serde_json::json!({
         "inline_keyboard": [
+            [
+                toggle_btn
+            ],
             [
                 { "text": "🩺 检测状态", "callback_data": "cmd:check" },
                 { "text": "🧪 发送测试提醒", "callback_data": "cmd:test" }
@@ -562,10 +568,9 @@ pub fn build_menu_keyboard(paused: bool) -> serde_json::Value {
             ],
             [
                 { "text": "📋 代币列表", "callback_data": "cmd:list" },
-                toggle_btn
+                { "text": "🔓 全金额 (/min 0)", "callback_data": "cmd:min0" }
             ],
             [
-                { "text": "🔓 恢复全金额 (/min 0)", "callback_data": "cmd:min0" },
                 { "text": "❓ 全部指令帮助", "callback_data": "cmd:help" }
             ]
         ]
@@ -782,7 +787,7 @@ pub fn format_active_check_report(r: &ActiveCheckReport) -> String {
             r.monitored_tokens,
             escape_html(&r.min_transfer_amount),
             if r.paused {
-                "⏸ 已暂停"
+                "🛑 已停止监控"
             } else {
                 "已开启"
             }

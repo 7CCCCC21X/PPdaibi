@@ -64,6 +64,9 @@ impl DigestScheduler {
     }
 
     pub async fn maybe_enqueue_digest_now(&self) -> bool {
+        if self.monitor_state.is_paused() {
+            return false;
+        }
         let hours = self.monitor_state.daily_report_hours();
         if hours.is_empty() {
             return false;
@@ -101,6 +104,9 @@ impl DigestScheduler {
 
     /// Generate and enqueue an idempotent 24h digest for a specific `(YYYY-MM-DD, HH)` Beijing slot.
     pub async fn enqueue_digest_for_slot(&self, date_str: &str, hour: u8) -> Result<bool> {
+        if self.monitor_state.is_paused() {
+            return Ok(false);
+        }
         let labels = self.monitor_state.label_map_lowercase();
         let summary = self.db.get_period_summary(24, &labels).await?;
         let html = format_period_summary(&summary, true);

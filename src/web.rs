@@ -265,6 +265,7 @@ pub fn build_web_routes() -> Router<HealthState> {
         .route("/api/check", get(api_check))
         .route("/api/queue/failed", get(api_queue_failed))
         .route("/api/auth/verify", post(api_auth_verify))
+        .route("/api/control/stop", post(api_control_pause))
         .route("/api/control/pause", post(api_control_pause))
         .route("/api/control/resume", post(api_control_resume))
         .route("/api/control/min", post(api_control_min))
@@ -925,9 +926,17 @@ async fn api_control_pause(
         )
     })?;
     st.monitor_state.set_paused(true);
+    let cleared_pending = st.db.clear_pending_notifications().await.unwrap_or(0);
     rt.check_cache.invalidate_all();
-    info!("Paused notifications via Web Console");
-    Ok(Json(json!({ "ok": true, "paused": true })))
+    info!(
+        cleared_pending,
+        "Stopped all monitoring & notifications via Web Console"
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "paused": true,
+        "cleared_pending": cleared_pending
+    })))
 }
 
 async fn api_control_resume(
@@ -936,6 +945,22 @@ async fn api_control_resume(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
+    // Advance block cursor to current BSC tip before resuming so stopped-window transfers are not replayed
+    let tip = match st.http_pool.get_block_number().await {
+        Ok(b) => {
+            st.rpc_state.update_latest_chain_block(b);
+            Some(b)
+        }
+        Err(_) => {
+            let cached = st.rpc_state.latest_chain_block();
+            (cached > 0).then_some(cached)
+        }
+    };
+    if let Some(latest) = tip {
+        if st.db.advance_last_processed_block(latest).await.is_ok() {
+            st.rpc_state.set_last_processed_block(latest);
+        }
+    }
     st.db.set_paused(false).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -943,8 +968,9 @@ async fn api_control_resume(
         )
     })?;
     st.monitor_state.set_paused(false);
+    st.wake_dispatcher.notify_one();
     rt.check_cache.invalidate_all();
-    info!("Resumed notifications via Web Console");
+    info!("Resumed monitoring & notifications via Web Console");
     Ok(Json(json!({ "ok": true, "paused": false })))
 }
 

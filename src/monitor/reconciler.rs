@@ -155,6 +155,18 @@ impl BlockReconciler {
             }
         };
 
+        // When monitoring is stopped/paused, skip reorg scanning & eth_getLogs completely,
+        // and simply keep last_processed_block synced to latest_block so resuming never dumps
+        // historical transfers from the stopped period.
+        if self.monitor_state.is_paused() {
+            if latest_block > last_processed
+                && self.db.set_last_processed_block(latest_block).await.is_ok()
+            {
+                self.rpc_state.set_last_processed_block(latest_block);
+            }
+            return;
+        }
+
         // 1. Canonical block hash reorg check
         let reorg_rescan_from = if self.cfg.reorg_lookback_blocks > 0 {
             self.detect_and_handle_reorg(last_processed).await
@@ -212,7 +224,7 @@ impl BlockReconciler {
         let mut total_new_events = 0usize;
 
         while cursor <= latest_block {
-            if *self.shutdown_rx.borrow() {
+            if *self.shutdown_rx.borrow() || self.monitor_state.is_paused() {
                 break;
             }
             let window_end = cursor

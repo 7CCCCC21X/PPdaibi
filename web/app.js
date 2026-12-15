@@ -1058,7 +1058,7 @@
     $("kpi-backfill-events").textContent = formatInt(data.stats.http_backfill_events);
     $("kpi-whales").textContent = `大额 ${formatInt(data.stats.whale_events)}`;
 
-    $("kpi-notify-state").textContent = data.paused ? "已暂停" : "监听提醒中";
+    $("kpi-notify-state").textContent = data.paused ? "已停止监控" : "监听提醒中";
     $("kpi-notify-state").style.color = data.paused ? "var(--warn-text)" : "var(--ok-text)";
     const notifyDot = $("kpi-notify-dot");
     if (notifyDot) {
@@ -1072,21 +1072,21 @@
     $("kpi-dead-wrap").classList.toggle("has-alert", data.stats.queue.dead_letter > 0);
     $("kpi-reorgs").textContent = `重组 ${formatInt(data.stats.reorged_events)}`;
 
-    // Control pause button (do not clobber text while a pause/resume request is in flight)
+    // Control pause button (do not clobber text while a stop/resume request is in flight)
     const pauseBtn = $("btn-toggle-pause");
     const pauseDesc = $("pause-desc");
     if (pauseBtn.dataset.busy !== "1") {
       if (data.paused) {
-        pauseBtn.textContent = "恢复通知";
+        pauseBtn.textContent = "一键恢复监控";
         pauseBtn.className = "btn btn-success";
       } else {
-        pauseBtn.textContent = "暂停通知";
+        pauseBtn.textContent = "一键停止监控";
         pauseBtn.className = "btn btn-danger";
       }
     }
     pauseDesc.textContent = data.paused
-      ? "当前已暂停 Telegram 推送，后台仍在持续同步链上区块与记录数据"
-      : "当前已开启，链上捕获符合条件的转账后立即推送";
+      ? "已彻底停止链上订阅、扫块与全部 Telegram 推送（含待发队列、异常告警、定时简报与重启通知），恢复前不会再发任何消息"
+      : "当前已开启，链上捕获符合条件的转账后立即推送（点击右侧可一键停止全部监控并清空待发队列）";
 
     if (data.telegram_chat_id) {
       $("test-chat-desc").textContent = data.chat_id_masked
@@ -2195,11 +2195,21 @@
     if (!ensureUnlocked()) return;
     await withButtonBusy($("btn-toggle-pause"), "处理中...", async () => {
       const targetPaused = !state.paused;
-      const ep = targetPaused ? "/api/control/pause" : "/api/control/resume";
+      const ep = targetPaused ? "/api/control/stop" : "/api/control/resume";
       try {
-        await apiFetch(ep, { method: "POST" });
+        const res = await apiFetch(ep, { method: "POST" });
         state.paused = targetPaused;
-        toast(targetPaused ? "已暂停转账提醒通知" : "已恢复转账提醒通知", "ok");
+        if (targetPaused) {
+          const cleared = Number(res?.cleared_pending || 0);
+          toast(
+            cleared > 0
+              ? `已一键停止全部监控与推送（并清空 ${cleared} 条待发队列）`
+              : "已一键停止全部监控与推送",
+            "ok"
+          );
+        } else {
+          toast("已一键恢复实时监控与推送", "ok");
+        }
         await refreshAll(true);
       } catch (e) {
         handleControlError(e);

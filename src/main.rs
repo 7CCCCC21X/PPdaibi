@@ -230,30 +230,35 @@ async fn main() -> Result<()> {
     let alert_manager = AlertManager::new(
         db.clone(),
         Arc::clone(&tg_client),
+        Arc::clone(&monitor_state),
         cfg.telegram_chat_id.clone(),
         Arc::clone(&wake_dispatcher),
         cfg.alert_cooldown_secs,
     );
 
-    // 6. Enqueue startup confirmation message
-    let startup_html = format_startup_message(
-        &enabled_tokens,
-        start_block,
-        is_resumed,
-        &min_transfer_amount,
-        cfg.bsc_ws_rpc_urls.len(),
-        cfg.bsc_http_rpc_urls.len(),
-        db.backend_name(),
-        paused,
-    );
-    let startup_key = format!("startup:{}", Utc::now().timestamp_millis());
-    if let Err(e) = db
-        .enqueue_notification(&startup_key, &cfg.telegram_chat_id, &startup_html, 10)
-        .await
-    {
-        warn!(error = %e, "Failed enqueueing startup notification");
+    // 6. Enqueue startup confirmation message ONLY when monitoring is active (not stopped/paused)
+    if paused {
+        info!("Monitor started in stopped/paused state; suppressing startup Telegram message");
     } else {
-        wake_dispatcher.notify_one();
+        let startup_html = format_startup_message(
+            &enabled_tokens,
+            start_block,
+            is_resumed,
+            &min_transfer_amount,
+            cfg.bsc_ws_rpc_urls.len(),
+            cfg.bsc_http_rpc_urls.len(),
+            db.backend_name(),
+            paused,
+        );
+        let startup_key = format!("startup:{}", Utc::now().timestamp_millis());
+        if let Err(e) = db
+            .enqueue_notification(&startup_key, &cfg.telegram_chat_id, &startup_html, 10)
+            .await
+        {
+            warn!(error = %e, "Failed enqueueing startup notification");
+        } else {
+            wake_dispatcher.notify_one();
+        }
     }
 
     // 7. Bind HTTP server early so port conflicts fail fast, then spawn background tasks
@@ -287,6 +292,7 @@ async fn main() -> Result<()> {
         let dispatcher = NotificationDispatcher::new(
             db.clone(),
             Arc::clone(&tg_client),
+            Arc::clone(&monitor_state),
             Arc::clone(&wake_dispatcher),
             cfg.telegram_min_interval_ms,
             cfg.max_retry_attempts,
@@ -366,6 +372,7 @@ async fn main() -> Result<()> {
             Arc::clone(&processor),
             Arc::clone(&monitor_state),
             Arc::clone(&rpc_state),
+            Arc::clone(&wake_dispatcher),
             started_at,
             shutdown_rx.clone(),
         );

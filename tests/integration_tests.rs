@@ -315,6 +315,7 @@ async fn test_end_to_end_ws_capture_dedup_and_concurrent_burst() {
         NotificationDispatcher::new(
             db.clone(),
             Arc::clone(&tg),
+            Arc::clone(&monitor_state),
             Arc::clone(&wake_disp),
             10,
             4,
@@ -629,11 +630,22 @@ async fn test_telegram_429_rate_limit_and_dead_letter_no_silent_drop() {
         .unwrap();
 
     let tg = TelegramClient::new(tg_server.uri(), "test_token".to_string()).unwrap();
+    let (monitor_state, _tokens_rx) = MonitorState::new(vec![], false, "0".to_string());
     let wake = Arc::new(Notify::new());
     let (stx, srx) = watch::channel(false);
 
     let handle = tokio::spawn(
-        NotificationDispatcher::new(db.clone(), tg, Arc::clone(&wake), 10, 3, true, srx).run(),
+        NotificationDispatcher::new(
+            db.clone(),
+            tg,
+            Arc::clone(&monitor_state),
+            Arc::clone(&wake),
+            10,
+            3,
+            true,
+            srx,
+        )
+        .run(),
     );
     wake.notify_one();
 
@@ -880,6 +892,7 @@ async fn test_admin_whitelist_commands_and_health_endpoint() {
         Arc::clone(&processor),
         Arc::clone(&monitor_state),
         Arc::clone(&rpc_state),
+        Arc::clone(&wake_dispatcher),
         Instant::now(),
         srx,
     );
@@ -1655,7 +1668,14 @@ async fn test_ws_removed_true_reorg_signal_and_alert_cooldown() {
 
     // 3. Verify AlertManager rate limiting (cooldown) + single recovery notice
     let tg = TelegramClient::new(tg_server.uri(), "test_token".to_string()).unwrap();
-    let am = AlertManager::new(db.clone(), tg, "-100999".to_string(), wake_disp, 300);
+    let am = AlertManager::new(
+        db.clone(),
+        tg,
+        Arc::clone(&monitor_state),
+        "-100999".to_string(),
+        wake_disp,
+        300,
+    );
 
     // Trigger same anomaly 3 times inside cooldown -> only 1 alert queued!
     am.report_anomaly(AlertKind::SyncLag, "lag 150").await;
@@ -2470,6 +2490,7 @@ async fn test_audit_fixes_hardening_and_regressions() {
         Arc::clone(&processor),
         Arc::clone(&monitor_state),
         Arc::clone(&rpc_state),
+        Arc::clone(&wake),
         Instant::now(),
         srx,
     );
@@ -2757,5 +2778,383 @@ async fn test_audit_fixes_hardening_and_regressions() {
         .unwrap();
     assert_eq!(blocked.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
 
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_one_click_stop_silences_all_channels_and_clears_queue() {
+    let rpc_server = MockServer::start().await;
+    let dex_server = MockServer::start().await;
+    let tg_server = MockServer::start().await;
+
+    let get_logs_calls = Arc::new(AtomicUsize::new(0));
+    let get_logs_calls_c = Arc::clone(&get_logs_calls);
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let m = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = body.get("id").cloned().unwrap_or(json!(1));
+            match m {
+                "eth_blockNumber" => {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"jsonrpc":"2.0","id":id,"result":"0x41a"}))
+                    // 1050
+                }
+                "eth_getLogs" => {
+                    get_logs_calls_c.fetch_add(1, Ordering::SeqCst);
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"jsonrpc":"2.0","id":id,"result":[]}))
+                }
+                "eth_getTransactionByHash" | "eth_getTransactionReceipt" => {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"jsonrpc":"2.0","id":id,"result":null}))
+                }
+                _ => ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc":"2.0","id":id,"result":null})),
+            }
+        })
+        .mount(&rpc_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"pairs": []})))
+        .mount(&dex_server)
+        .await;
+
+    let tg_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let tg_payloads_c = Arc::clone(&tg_payloads);
+    Mock::given(method("POST"))
+        .and(path("/bottest_token/sendMessage"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            tg_payloads_c.lock().unwrap().push(body);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": { "message_id": 77 }
+            }))
+        })
+        .mount(&tg_server)
+        .await;
+
+    let cfg = test_config(
+        vec![rpc_server.uri()],
+        vec![],
+        tg_server.uri(),
+        dex_server.uri(),
+        "sqlite::memory:".to_string(),
+    );
+    let db = Database::connect(&cfg.database_url).await.unwrap();
+    let tok = test_token(TOKEN_ADDR, "TEST", "Test Token", 18);
+    db.upsert_token(&tok).await.unwrap();
+    db.advance_last_processed_block(1000).await.unwrap();
+
+    let (monitor_state, tokens_rx) = MonitorState::new(vec![tok], false, "0".to_string());
+    assert_eq!(tokens_rx.borrow().as_slice(), &[TOKEN_ADDR]);
+
+    let http_pool = HttpRpcPool::new(cfg.bsc_http_rpc_urls.clone()).unwrap();
+    let rpc_state = Arc::new(RpcRuntimeState::new(false));
+    rpc_state.set_last_processed_block(1000);
+    let price_service = PriceService::new(cfg.dexscreener_api_base_url.clone(), 60, HashSet::new());
+    let enrichment = EnrichmentService::new(Arc::clone(&http_pool), price_service, 800);
+    let tg =
+        TelegramClient::new(cfg.telegram_api_base_url.clone(), "test_token".to_string()).unwrap();
+    let wake_disp = Arc::new(Notify::new());
+    let reconcile_notify = Arc::new(Notify::new());
+    let processor = EventProcessor::new(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&http_pool),
+        Arc::clone(&enrichment),
+        Arc::clone(&monitor_state),
+        Arc::clone(&rpc_state),
+        Arc::clone(&wake_disp),
+        Arc::clone(&reconcile_notify),
+    );
+
+    // Record one notified transfer BEFORE stopping so we can later test removed/reorg suppression
+    let pre_tx = B256::repeat_byte(0xaa);
+    let pre_bh = B256::repeat_byte(0xbb);
+    let now_s = Utc::now().timestamp();
+    assert!(
+        processor
+            .process_log(ParsedTransferLog {
+                token_address: TOKEN_ADDR,
+                from: USER_FROM,
+                to: USER_TO,
+                amount: parse_decimal_to_u256("500", 18).unwrap(),
+                tx_hash: pre_tx,
+                log_index: 0,
+                block_number: 1001,
+                block_hash: pre_bh,
+                block_timestamp: Some(now_s as u64),
+                removed: false,
+                detected_at_ms: now_s * 1000,
+                source: EventSource::Ws,
+            })
+            .await
+    );
+    // Plus 2 extra pending notifications in queue (total 3 pending before /stop)
+    db.enqueue_notification("backlog_1", "-100999", "old alert 1", 0)
+        .await
+        .unwrap();
+    db.enqueue_notification("backlog_2", "-100999", "old alert 2", 0)
+        .await
+        .unwrap();
+    assert_eq!(db.get_queue_counts().await.unwrap().pending, 3);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cmd = CommandHandler::new(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&tg),
+        Arc::clone(&http_pool),
+        Arc::clone(&enrichment),
+        Arc::clone(&processor),
+        Arc::clone(&monitor_state),
+        Arc::clone(&rpc_state),
+        Arc::clone(&wake_disp),
+        Instant::now(),
+        shutdown_rx.clone(),
+    );
+
+    // 1. Admin invokes `/stop` -> persists paused, unsubscribes WS tokens, purges pending queue
+    cmd.handle_message(TgMessage {
+        message_id: 10,
+        from: Some(TgUser {
+            id: 42,
+            username: Some("admin".to_string()),
+        }),
+        chat: TgChat { id: 999 },
+        text: Some("/stop".to_string()),
+    })
+    .await;
+
+    assert!(monitor_state.is_paused());
+    assert!(db.is_paused().await.unwrap());
+    assert!(
+        tokens_rx.borrow().is_empty(),
+        "WS watched token list must become empty immediately on /stop"
+    );
+    assert_eq!(
+        db.get_queue_counts().await.unwrap().pending,
+        0,
+        "/stop must clear all pending notifications"
+    );
+    {
+        let sent = tg_payloads.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let text = sent[0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("已一键停止全部监控与推送"),
+            "reply was: {text}"
+        );
+        assert!(
+            text.contains("<b>3</b>"),
+            "reply should report 3 cleared queued messages: {text}"
+        );
+        let kb = sent[0]["reply_markup"]["inline_keyboard"].to_string();
+        assert!(
+            kb.contains("cmd:resume"),
+            "stopped reply must offer one-click resume button"
+        );
+    }
+    tg_payloads.lock().unwrap().clear();
+
+    // 2. Live transfer & reorg removed log are completely silenced while stopped
+    assert!(
+        !processor
+            .process_log(ParsedTransferLog {
+                token_address: TOKEN_ADDR,
+                from: USER_FROM,
+                to: USER_TO,
+                amount: parse_decimal_to_u256("999", 18).unwrap(),
+                tx_hash: B256::repeat_byte(0xcc),
+                log_index: 1,
+                block_number: 1002,
+                block_hash: B256::repeat_byte(0xdd),
+                block_timestamp: Some(now_s as u64),
+                removed: false,
+                detected_at_ms: now_s * 1000,
+                source: EventSource::Ws,
+            })
+            .await
+    );
+    processor
+        .process_log(ParsedTransferLog {
+            token_address: TOKEN_ADDR,
+            from: USER_FROM,
+            to: USER_TO,
+            amount: parse_decimal_to_u256("500", 18).unwrap(),
+            tx_hash: pre_tx,
+            log_index: 0,
+            block_number: 1001,
+            block_hash: pre_bh,
+            block_timestamp: Some(now_s as u64),
+            removed: true,
+            detected_at_ms: now_s * 1000,
+            source: EventSource::Ws,
+        })
+        .await;
+    assert_eq!(
+        db.get_queue_counts().await.unwrap().pending,
+        0,
+        "live transfers and reorg events must not enqueue notifications while stopped"
+    );
+
+    // 3. AlertManager anomaly & recovery notices are silenced while stopped
+    let alert_mgr = AlertManager::new(
+        db.clone(),
+        Arc::clone(&tg),
+        Arc::clone(&monitor_state),
+        "-100999".to_string(),
+        Arc::clone(&wake_disp),
+        60,
+    );
+    alert_mgr
+        .report_anomaly(AlertKind::WsDisconnectedLong, "ws down")
+        .await;
+    alert_mgr
+        .report_recovered(AlertKind::WsDisconnectedLong, "ws up")
+        .await;
+    assert_eq!(
+        db.get_queue_counts().await.unwrap().pending,
+        0,
+        "AlertManager must stay completely silent while stopped"
+    );
+
+    // 4. DigestScheduler is silenced while stopped
+    let digest = DigestScheduler::new(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&monitor_state),
+        Arc::clone(&wake_disp),
+        shutdown_rx.clone(),
+    );
+    let digest_enqueued = digest
+        .enqueue_digest_for_slot("2026-12-15", 9)
+        .await
+        .unwrap();
+    assert!(!digest_enqueued);
+    assert_eq!(db.get_queue_counts().await.unwrap().pending, 0);
+
+    // 5. BlockReconciler skips eth_getLogs while stopped and advances block cursor to tip (1050)
+    let reconciler = BlockReconciler::new(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&http_pool),
+        Arc::clone(&processor),
+        Arc::clone(&monitor_state),
+        Arc::clone(&rpc_state),
+        Arc::clone(&reconcile_notify),
+        shutdown_rx.clone(),
+    );
+    reconciler.reconcile_once(true).await;
+    assert_eq!(
+        get_logs_calls.load(Ordering::SeqCst),
+        0,
+        "reconciler must not call eth_getLogs while stopped"
+    );
+    assert_eq!(
+        db.get_last_processed_block().await.unwrap(),
+        Some(1050),
+        "reconciler must advance block cursor to chain tip while stopped"
+    );
+
+    // 6. NotificationDispatcher refuses to claim or send even if a row is injected directly into DB
+    db.enqueue_notification("stray_while_stopped", "-100999", "SHOULD_NOT_SEND", 10)
+        .await
+        .unwrap();
+    let (disp_tx, disp_rx) = watch::channel(false);
+    let disp_handle = tokio::spawn(
+        NotificationDispatcher::new(
+            db.clone(),
+            Arc::clone(&tg),
+            Arc::clone(&monitor_state),
+            Arc::clone(&wake_disp),
+            10,
+            3,
+            true,
+            disp_rx,
+        )
+        .run(),
+    );
+    wake_disp.notify_one();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let _ = disp_tx.send(true);
+    let _ = disp_handle.await;
+    assert!(
+        tg_payloads.lock().unwrap().is_empty(),
+        "NotificationDispatcher must never send to Telegram while stopped"
+    );
+    assert_eq!(db.get_queue_counts().await.unwrap().sent, 0);
+    // Clean up stray test row before resuming
+    db.clear_pending_notifications().await.unwrap();
+
+    // 7. Admin invokes `/resume` -> restores WS token subscription and unpauses cleanly
+    cmd.handle_message(TgMessage {
+        message_id: 11,
+        from: Some(TgUser {
+            id: 42,
+            username: Some("admin".to_string()),
+        }),
+        chat: TgChat { id: 999 },
+        text: Some("/resume".to_string()),
+    })
+    .await;
+    assert!(!monitor_state.is_paused());
+    assert!(!db.is_paused().await.unwrap());
+    assert_eq!(tokens_rx.borrow().as_slice(), &[TOKEN_ADDR]);
+    {
+        let sent = tg_payloads.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let kb = sent[0]["reply_markup"]["inline_keyboard"].to_string();
+        assert!(
+            kb.contains("cmd:stop"),
+            "resumed reply must offer one-click stop button"
+        );
+    }
+
+    // 8. Web Console `POST /api/control/stop` purges pending queue and returns cleared_pending
+    db.enqueue_notification("web_q1", "-100999", "msg1", 0)
+        .await
+        .unwrap();
+    db.enqueue_notification("web_q2", "-100999", "msg2", 0)
+        .await
+        .unwrap();
+    let app = build_health_router(HealthState {
+        cfg: Arc::clone(&cfg),
+        db: db.clone(),
+        http_pool: Arc::clone(&http_pool),
+        enrichment: Arc::clone(&enrichment),
+        processor: Arc::clone(&processor),
+        rpc_state: Arc::clone(&rpc_state),
+        monitor_state: Arc::clone(&monitor_state),
+        tg: Arc::clone(&tg),
+        wake_dispatcher: Arc::clone(&wake_disp),
+        started_at: Instant::now(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let stop_resp = client
+        .post(format!("http://{addr}/api/control/stop"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_resp.status(), reqwest::StatusCode::OK);
+    let body: Value = stop_resp.json().await.unwrap();
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(body["paused"], json!(true));
+    assert_eq!(body["cleared_pending"], json!(2));
+    assert!(monitor_state.is_paused());
+    assert_eq!(db.get_queue_counts().await.unwrap().pending, 0);
+
+    let _ = shutdown_tx.send(true);
     srv.abort();
 }

@@ -126,7 +126,8 @@ impl MonitorState {
                 rules_map.insert(addr, r);
             }
         }
-        let (tx, rx) = watch::channel(addrs);
+        let initial_ws_addrs = if runtime.paused { Vec::new() } else { addrs };
+        let (tx, rx) = watch::channel(initial_ws_addrs);
         let state = Arc::new(Self {
             tokens: RwLock::new(map),
             tokens_watch_tx: tx,
@@ -142,11 +143,17 @@ impl MonitorState {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.paused.load(Ordering::SeqCst)
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+        self.paused.store(paused, Ordering::SeqCst);
+        let ws_addrs = if paused {
+            Vec::new()
+        } else {
+            self.tokens.read().unwrap().keys().copied().collect()
+        };
+        let _ = self.tokens_watch_tx.send(ws_addrs);
     }
 
     pub fn min_transfer_amount(&self) -> String {
@@ -264,7 +271,9 @@ impl MonitorState {
                 }
                 guard.keys().copied().collect::<Vec<_>>()
             };
-            let _ = self.tokens_watch_tx.send(addrs);
+            if !self.is_paused() {
+                let _ = self.tokens_watch_tx.send(addrs);
+            }
         }
     }
 
@@ -275,7 +284,7 @@ impl MonitorState {
             let list = guard.keys().copied().collect::<Vec<_>>();
             (r, list)
         };
-        if removed.is_some() {
+        if removed.is_some() && !self.is_paused() {
             let _ = self.tokens_watch_tx.send(addrs);
         }
         removed
@@ -398,7 +407,12 @@ impl EventProcessor {
             return false;
         }
 
-        // 2. Skip zero-value transfers when configured (only actual token transfers)
+        // 2. Immediately short-circuit live transfers when monitoring is stopped/paused
+        if !suppress_telegram && self.monitor_state.is_paused() {
+            return false;
+        }
+
+        // 3. Skip zero-value transfers when configured (only actual token transfers)
         if self.cfg.ignore_zero_value_transfers && log.amount.is_zero() {
             debug!(
                 tx_hash = %tx_hash_hex,
@@ -408,18 +422,18 @@ impl EventProcessor {
             return false;
         }
 
-        // 3. Ensure token is currently enabled in monitor state
+        // 4. Ensure token is currently enabled in monitor state
         let Some(token) = self.monitor_state.get_token(&log.token_address) else {
             return false;
         };
 
-        // 4. Fast in-memory dedup check (keyed with block_hash so reorg re-inclusions still hit DB)
+        // 5. Fast in-memory dedup check (keyed with block_hash so reorg re-inclusions still hit DB)
         let cache_key = (log.tx_hash, log.log_index, log.block_hash);
         if self.seen_cache.get(&cache_key).await.is_some() {
             return false;
         }
 
-        // 5. Evaluate address rules (labels / watchlist / ignore-list), paused & min_transfer_amount
+        // 6. Evaluate address rules (labels / watchlist / ignore-list), paused & min_transfer_amount
         let from_rule = self.monitor_state.get_address_rule(&log.from);
         let to_rule = self.monitor_state.get_address_rule(&log.to);
         let from_label = from_rule
@@ -454,7 +468,7 @@ impl EventProcessor {
         let from_checksum = address_checksum(log.from);
         let to_checksum = address_checksum(log.to);
 
-        // 6. Enrich (skip heavy RPC enrichment when ignored/below-min/paused to conserve RPC quota)
+        // 7. Enrich (skip heavy RPC enrichment when ignored/below-min/paused to conserve RPC quota)
         let (
             transfer_type,
             block_timestamp,
@@ -495,12 +509,27 @@ impl EventProcessor {
             (quick_type, ts, None, None, None, latency)
         };
 
-        // 7. Apply transfer-type notification filter (watched wallets bypass type filter too)
-        let type_allowed = is_watched || self.monitor_state.is_type_enabled(transfer_type);
-        let should_notify = !suppress_telegram && !paused && pre_eligible && type_allowed;
-        let filtered_out = !pre_eligible || !type_allowed || (paused && !suppress_telegram);
+        // Re-check live stop/pause and token enabled status AFTER async enrichment so in-flight
+        // events can never leak a Telegram notification after /stop or /remove has been executed.
+        let paused_now = self.monitor_state.is_paused();
+        let token_still_active = self.monitor_state.get_token(&log.token_address).is_some();
+        if !suppress_telegram && (paused_now || !token_still_active) {
+            debug!(
+                tx = %tx_hash_hex,
+                log_index = log.log_index,
+                paused_now,
+                token_still_active,
+                "Discarding in-flight transfer event after stop/remove"
+            );
+            return false;
+        }
 
-        // 8. Determine whale / large-transfer badge using live dynamic thresholds
+        // 8. Apply transfer-type notification filter (watched wallets bypass type filter too)
+        let type_allowed = is_watched || self.monitor_state.is_type_enabled(transfer_type);
+        let should_notify = !suppress_telegram && !paused_now && pre_eligible && type_allowed;
+        let filtered_out = !pre_eligible || !type_allowed || (paused_now && !suppress_telegram);
+
+        // 9. Determine whale / large-transfer badge using live dynamic thresholds
         let whale_usd_thresh = self.monitor_state.whale_threshold_usd();
         let whale_amt_thresh = self.monitor_state.whale_threshold_amount();
         let is_whale_usd = match (usd_value, whale_usd_thresh) {
@@ -606,7 +635,8 @@ impl EventProcessor {
                     .await;
 
                 // Dual-channel routing: mirror whale / watched-wallet alerts to dedicated WHALE_CHAT_ID
-                if let (true, Some((_, html, _)), Some(whale_chat)) = (
+                if let (true, true, Some((_, html, _)), Some(whale_chat)) = (
+                    !self.monitor_state.is_paused(),
                     is_whale || is_watched,
                     notif_payload.as_ref(),
                     self.cfg.whale_chat_id.as_deref(),
@@ -626,7 +656,12 @@ impl EventProcessor {
                 }
 
                 if should_notify {
-                    self.wake_dispatcher.notify_one();
+                    if self.monitor_state.is_paused() {
+                        // Edge case: /stop arrived mid-insert after the post-enrichment pause check
+                        let _ = self.db.clear_pending_notifications().await;
+                    } else {
+                        self.wake_dispatcher.notify_one();
+                    }
                 }
 
                 let _ = self.db.increment_stat("events_detected", 1).await;
@@ -775,7 +810,7 @@ impl EventProcessor {
         match self.db.mark_event_reorged(tx_hash, log_index).await {
             Ok(Some(ev)) => {
                 let _ = self.db.increment_stat("events_reorged", 1).await;
-                if ev.notified && self.cfg.notify_on_reorg {
+                if ev.notified && self.cfg.notify_on_reorg && !self.monitor_state.is_paused() {
                     let html = format_reorg_alert(&ev);
                     let key = format!("reorg:{}:{}", ev.tx_hash, ev.log_index);
                     if let Ok(true) = self
@@ -806,6 +841,7 @@ impl EventProcessor {
                     .db
                     .increment_stat("events_reorged", events.len() as i64)
                     .await;
+                let paused = self.monitor_state.is_paused();
                 for ev in events {
                     if let (Ok(tx_b), Ok(bh_b)) =
                         (ev.tx_hash.parse::<B256>(), ev.block_hash.parse::<B256>())
@@ -814,7 +850,7 @@ impl EventProcessor {
                             .invalidate(&(tx_b, ev.log_index as u32, bh_b))
                             .await;
                     }
-                    if ev.notified && self.cfg.notify_on_reorg {
+                    if ev.notified && self.cfg.notify_on_reorg && !paused {
                         let html = format_reorg_alert(&ev);
                         let key = format!("reorg:{}:{}", ev.tx_hash, ev.log_index);
                         if let Ok(true) = self

@@ -511,6 +511,27 @@ impl Database {
         }
     }
 
+    pub async fn clear_pending_notifications(&self) -> Result<u64> {
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::clear_pending_notifications(p).await,
+            DbBackend::Sqlite(p) => sqlite::clear_pending_notifications(p).await,
+        }
+    }
+
+    pub async fn cancel_sending_notification(&self, id: i64) -> Result<bool> {
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::cancel_sending_notification(p, id).await,
+            DbBackend::Sqlite(p) => sqlite::cancel_sending_notification(p, id).await,
+        }
+    }
+
+    pub async fn clear_expired_sending_leases(&self, now_secs: i64) -> Result<u64> {
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::clear_expired_sending_leases(p, now_secs).await,
+            DbBackend::Sqlite(p) => sqlite::clear_expired_sending_leases(p, now_secs).await,
+        }
+    }
+
     pub async fn prune_old_sent_notifications(&self, older_than_secs: i64) -> Result<u64> {
         const SENT_PRUNE_BATCH: i64 = 1_000;
         match &self.backend {

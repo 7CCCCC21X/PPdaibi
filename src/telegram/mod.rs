@@ -546,6 +546,8 @@ impl TelegramClient {
         let url = self.endpoint("setMyCommands");
         let command_list = json!([
             { "command": "menu", "description": "打开快捷操作菜单面板" },
+            { "command": "stop", "description": "🛑 一键停止全部监控与推送（清空待发队列）" },
+            { "command": "resume", "description": "▶️ 一键恢复监控与推送" },
             { "command": "check", "description": "实时检测全链路健康状态（不发测试消息）" },
             { "command": "test", "description": "全链路自检并向目标群发送测试提醒" },
             { "command": "status", "description": "查看运行状态与节点同步" },
@@ -554,8 +556,7 @@ impl TelegramClient {
             { "command": "recent", "description": "查看最近10笔转账" },
             { "command": "token", "description": "查看当前监控代币信息" },
             { "command": "list", "description": "查看所有监控代币" },
-            { "command": "pause", "description": "暂停转账通知" },
-            { "command": "resume", "description": "恢复转账通知" },
+            { "command": "pause", "description": "停止监控与推送（同 /stop）" },
             { "command": "min", "description": "设置最低提醒数量 (/min 1000 或 /min 0)" },
             { "command": "whale", "description": "设置大额提醒阈值 (/whale 5000)" },
             { "command": "types", "description": "设置通知交易类型 (/types buy,sell 或 all)" },

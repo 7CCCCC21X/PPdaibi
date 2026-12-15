@@ -707,6 +707,36 @@ pub async fn retry_single_dead_letter_notification(
     Ok(res.rows_affected() > 0)
 }
 
+pub async fn clear_pending_notifications(pool: &PgPool) -> Result<u64> {
+    let res = sqlx::query("DELETE FROM notification_queue WHERE status = 'pending'")
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn cancel_sending_notification(pool: &PgPool, id: i64) -> Result<bool> {
+    let res = sqlx::query("DELETE FROM notification_queue WHERE id = $1 AND status = 'sending'")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn clear_expired_sending_leases(pool: &PgPool, now: i64) -> Result<u64> {
+    let res = sqlx::query(
+        r#"
+        DELETE FROM notification_queue
+        WHERE status = 'sending'
+          AND lease_until IS NOT NULL
+          AND lease_until <= $1
+        "#,
+    )
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 pub async fn prune_old_sent_notifications(
     pool: &PgPool,
     older_than: i64,
