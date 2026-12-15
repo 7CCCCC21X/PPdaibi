@@ -195,7 +195,11 @@ impl WsSubscriber {
                         return Ok(SessionExit::Shutdown);
                     }
                 }
-                Ok(()) = self.tokens_rx.changed() => {
+                res = self.tokens_rx.changed() => {
+                    if res.is_err() {
+                        let _ = write.send(Message::Close(None)).await;
+                        return Ok(SessionExit::Shutdown);
+                    }
                     let updated_tokens = self.tokens_rx.borrow_and_update().clone();
                     info!(token_count = updated_tokens.len(), "Monitored token list changed; refreshing WebSocket logs subscription");
                     if let Some(old_req) = pending_logs_req_id.take() {

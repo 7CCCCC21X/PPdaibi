@@ -3537,6 +3537,70 @@ async fn test_seamless_token_switch_small_amount_filter_and_env_sync() {
         json!("100000")
     );
     assert_eq!(active_view["uses_custom_min"], json!(true));
+
+    // 5b. Web `POST /api/control/min` in single-token mode automatically clears the sole active
+    //     token's stale per-token override (`synced_single_symbol == "PREDICT"`)
+    let web_min_sync = client
+        .post(format!("http://{addr}/api/control/min"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "amount": "2.5k" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_min_sync.status(), reqwest::StatusCode::OK);
+    let min_body: Value = web_min_sync.json().await.unwrap();
+    assert_eq!(min_body["min_transfer_amount"], json!("2500"));
+    assert_eq!(min_body["synced_single_symbol"], json!("PREDICT"));
+    assert_eq!(
+        monitor_state
+            .get_token(&TOKEN_ADDR)
+            .unwrap()
+            .min_transfer_amount,
+        None
+    );
+
+    // 5c. Telegram `/switch USDT 0` when global min is 2500 resets global min to 0 so USDT is unfiltered
+    cmd.handle_message(mk_admin("/switch USDT 0")).await;
+    assert_eq!(monitor_state.min_transfer_amount(), "0");
+    assert_eq!(
+        monitor_state
+            .get_token(&TOKEN2_ADDR)
+            .unwrap()
+            .min_transfer_amount,
+        None
+    );
+
+    // 5d. Telegram spaced shorthand `/min 5 万` parses as 50000 (not 5!)
+    cmd.handle_message(mk_admin("/min 5 万")).await;
+    assert_eq!(monitor_state.min_transfer_amount(), "50000");
+
+    // 5e. Atomic `advance_last_processed_block` never rewinds backwards
+    db.advance_last_processed_block(1500).await.unwrap();
+    assert_eq!(db.get_last_processed_block().await.unwrap(), Some(2000));
+
+    // 5f. While stopped, Web dead-letter retry and notify=true backfill return 409 Conflict
+    let stop_r = client
+        .post(format!("http://{addr}/api/control/stop"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_r.status(), reqwest::StatusCode::OK);
+    let retry_while_stopped = client
+        .post(format!("http://{addr}/api/control/queue/retry"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry_while_stopped.status(), reqwest::StatusCode::CONFLICT);
+    let bf_notify_stopped = client
+        .post(format!("http://{addr}/api/control/backfill"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({ "blocks": 10, "notify": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bf_notify_stopped.status(), reqwest::StatusCode::CONFLICT);
     srv.abort();
 
     // 6. Smart startup env sync (`sync_startup_tokens`):
@@ -3545,10 +3609,12 @@ async fn test_seamless_token_switch_small_amount_filter_and_env_sync() {
     env_cfg.initial_token_addresses = vec![TOKEN_ADDR];
     env_cfg.token_address_from_env = true;
 
-    // 6a. Fresh DB seeds TOKEN_ADDR
-    bsc_token_monitor::monitor::sync_startup_tokens(&sync_db, &http_pool, &env_cfg)
-        .await
-        .unwrap();
+    // 6a. Fresh DB seeds TOKEN_ADDR -> returns Ok(false)
+    let seeded_switch =
+        bsc_token_monitor::monitor::sync_startup_tokens(&sync_db, &http_pool, &env_cfg)
+            .await
+            .unwrap();
+    assert!(!seeded_switch);
     let enabled = sync_db.list_enabled_tokens().await.unwrap();
     assert_eq!(enabled.len(), 1);
     assert_eq!(enabled[0].address, address_key(TOKEN_ADDR));
@@ -3556,9 +3622,11 @@ async fn test_seamless_token_switch_small_amount_filter_and_env_sync() {
     // 6b. User switches live to TOKEN2_ADDR, then restarts with UNCHANGED env TOKEN_ADDRESS=TOKEN_ADDR
     let tok2 = test_token(TOKEN2_ADDR, "USDT", "Tether USD", 18);
     sync_db.switch_to_single_token(&tok2, None).await.unwrap();
-    bsc_token_monitor::monitor::sync_startup_tokens(&sync_db, &http_pool, &env_cfg)
-        .await
-        .unwrap();
+    let restart_switch =
+        bsc_token_monitor::monitor::sync_startup_tokens(&sync_db, &http_pool, &env_cfg)
+            .await
+            .unwrap();
+    assert!(!restart_switch);
     let enabled_after_restart = sync_db.list_enabled_tokens().await.unwrap();
     assert_eq!(enabled_after_restart.len(), 1);
     assert_eq!(
@@ -3567,11 +3635,16 @@ async fn test_seamless_token_switch_small_amount_filter_and_env_sync() {
         "restart with unchanged TOKEN_ADDRESS env must preserve live switched token"
     );
 
-    // 6c. User explicitly changes Railway env TOKEN_ADDRESS=token3_addr and redeploys -> seamlessly switches!
+    // 6c. User explicitly changes Railway env TOKEN_ADDRESS=token3_addr and redeploys -> returns Ok(true)!
     env_cfg.initial_token_addresses = vec![token3_addr];
-    bsc_token_monitor::monitor::sync_startup_tokens(&sync_db, &http_pool, &env_cfg)
-        .await
-        .unwrap();
+    let env_changed_switch =
+        bsc_token_monitor::monitor::sync_startup_tokens(&sync_db, &http_pool, &env_cfg)
+            .await
+            .unwrap();
+    assert!(
+        env_changed_switch,
+        "explicit TOKEN_ADDRESS env change must return true so main advances block cursor"
+    );
     let enabled_after_env_change = sync_db.list_enabled_tokens().await.unwrap();
     assert_eq!(enabled_after_env_change.len(), 1);
     assert_eq!(

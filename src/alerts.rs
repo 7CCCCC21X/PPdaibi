@@ -183,6 +183,9 @@ impl AlertManager {
     }
 
     async fn dispatch_alert(&self, kind: AlertKind, phase: &str, now_ts: i64, html: &str) -> bool {
+        if self.is_silenced() {
+            return false;
+        }
         // When the DB itself is the faulty component, send directly via Telegram HTTP API
         // so operators are still alerted immediately.
         if kind == AlertKind::DatabaseError {
@@ -202,10 +205,17 @@ impl AlertManager {
             .await
         {
             Ok(_) => {
+                if self.is_silenced() {
+                    let _ = self.db.clear_pending_notifications().await;
+                    return false;
+                }
                 self.wake_notify.notify_one();
                 true
             }
             Err(e) => {
+                if self.is_silenced() {
+                    return false;
+                }
                 error!(error = %e, "Failed enqueueing alert into DB; falling back to direct Telegram send");
                 match self.tg.send_html(&self.chat_id, html).await {
                     TelegramSendOutcome::Sent(_) => true,

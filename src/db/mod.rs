@@ -141,11 +141,16 @@ impl Database {
     }
 
     pub async fn advance_last_processed_block(&self, block: u64) -> Result<()> {
-        let current = self.get_last_processed_block().await?.unwrap_or(0);
-        if block > current {
-            self.set_last_processed_block(block).await?;
+        let now = Utc::now().timestamp();
+        let val = i64::try_from(block).unwrap_or(i64::MAX);
+        match &self.backend {
+            DbBackend::Postgres(p) => {
+                postgres::advance_numeric_state(p, STATE_LAST_PROCESSED_BLOCK, val, now).await
+            }
+            DbBackend::Sqlite(p) => {
+                sqlite::advance_numeric_state(p, STATE_LAST_PROCESSED_BLOCK, val, now).await
+            }
         }
-        Ok(())
     }
 
     pub async fn is_paused(&self) -> Result<bool> {

@@ -1721,11 +1721,19 @@ input[type="search"]::-webkit-search-decoration {
   padding: 2px 7px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 500;
-  color: var(--accent-primary);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
+  font-weight: 600;
+  color: var(--accent-text);
+  background: var(--accent-gold-soft);
+  border: 1px solid var(--accent-gold-border);
   white-space: nowrap;
+}
+
+.feed-table tbody tr.is-filtered {
+  opacity: 0.64;
+}
+
+.feed-table tbody tr.is-filtered:hover {
+  opacity: 0.92;
 }
 
 .token-grid {

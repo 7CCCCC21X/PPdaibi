@@ -62,7 +62,8 @@ async fn main() -> Result<()> {
     );
 
     // 3. Seed or seamlessly sync initial configured token(s) without overwriting live switches
-    bsc_token_monitor::monitor::sync_startup_tokens(&db, &http_pool, &cfg).await?;
+    let env_switched =
+        bsc_token_monitor::monitor::sync_startup_tokens(&db, &http_pool, &cfg).await?;
 
     // 4. Load persisted state (paused, thresholds, type filter, digest schedule, address rules, tokens)
     let paused = db.is_paused().await?;
@@ -115,35 +116,44 @@ async fn main() -> Result<()> {
         .await
         .context("failed fetching current BSC latest block")?;
 
-    let (start_block, is_resumed) = match db.get_last_processed_block().await? {
-        Some(prev) => {
-            info!(
-                last_processed_block = prev,
-                latest_block,
-                gap = latest_block.saturating_sub(prev),
-                "Resuming from persisted block cursor; reconciler will backfill missed blocks"
-            );
-            (prev, true)
-        }
-        None => {
-            info!(
-                start_block = latest_block,
-                "First startup: initializing cursor at latest BSC block (skipping historical replay)"
-            );
-            db.set_last_processed_block(latest_block).await?;
-            if let Ok(Some(header)) = http_pool.get_block_header_fresh(latest_block).await {
-                let ts = parse_hex_u64(&header.timestamp).unwrap_or(0) as i64;
-                let _ = db
-                    .upsert_recent_block(&RecentBlockRecord {
-                        block_number: latest_block as i64,
-                        block_hash: header.hash.to_ascii_lowercase(),
-                        parent_hash: header.parent_hash.to_ascii_lowercase(),
-                        block_timestamp: ts,
-                        processed_at: Utc::now().timestamp(),
-                    })
-                    .await;
+    let (start_block, is_resumed) = if env_switched {
+        info!(
+            start_block = latest_block,
+            "TOKEN_ADDRESS env changed on redeploy; advancing cursor to latest BSC tip to skip old-gap replay"
+        );
+        db.advance_last_processed_block(latest_block).await?;
+        (latest_block, false)
+    } else {
+        match db.get_last_processed_block().await? {
+            Some(prev) => {
+                info!(
+                    last_processed_block = prev,
+                    latest_block,
+                    gap = latest_block.saturating_sub(prev),
+                    "Resuming from persisted block cursor; reconciler will backfill missed blocks"
+                );
+                (prev, true)
             }
-            (latest_block, false)
+            None => {
+                info!(
+                    start_block = latest_block,
+                    "First startup: initializing cursor at latest BSC block (skipping historical replay)"
+                );
+                db.set_last_processed_block(latest_block).await?;
+                if let Ok(Some(header)) = http_pool.get_block_header_fresh(latest_block).await {
+                    let ts = parse_hex_u64(&header.timestamp).unwrap_or(0) as i64;
+                    let _ = db
+                        .upsert_recent_block(&RecentBlockRecord {
+                            block_number: latest_block as i64,
+                            block_hash: header.hash.to_ascii_lowercase(),
+                            parent_hash: header.parent_hash.to_ascii_lowercase(),
+                            block_timestamp: ts,
+                            processed_at: Utc::now().timestamp(),
+                        })
+                        .await;
+                }
+                (latest_block, false)
+            }
         }
     };
 
@@ -218,11 +228,12 @@ async fn main() -> Result<()> {
     if paused {
         info!("Monitor started in stopped/paused state; suppressing startup Telegram message");
     } else {
+        let startup_min = monitor_state.effective_min_display();
         let startup_html = format_startup_message(
             &enabled_tokens,
             start_block,
             is_resumed,
-            &min_transfer_amount,
+            &startup_min,
             cfg.bsc_ws_rpc_urls.len(),
             cfg.bsc_http_rpc_urls.len(),
             db.backend_name(),

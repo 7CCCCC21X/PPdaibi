@@ -1007,6 +1007,25 @@
       .join("");
   }
 
+  function syncPauseButtonState(paused) {
+    const pauseBtn = $("btn-toggle-pause");
+    const pauseDesc = $("pause-desc");
+    if (pauseBtn && pauseBtn.dataset.busy !== "1") {
+      if (paused) {
+        pauseBtn.textContent = "一键恢复监控";
+        pauseBtn.className = "btn btn-success";
+      } else {
+        pauseBtn.textContent = "一键停止监控";
+        pauseBtn.className = "btn btn-danger";
+      }
+    }
+    if (pauseDesc) {
+      pauseDesc.textContent = paused
+        ? "已彻底停止链上订阅、扫块与全部 Telegram 推送（含待发队列、异常告警、定时简报与重启通知），恢复前不会再发任何消息"
+        : "当前已开启，链上捕获符合条件的转账后立即推送（点击右侧可一键停止全部监控并清空待发队列）";
+    }
+  }
+
   function renderOverview(data) {
     state.overview = data;
     state.authConfigured = Boolean(data.auth_configured);
@@ -1017,7 +1036,10 @@
     // Rail live status
     const dot = $("ws-dot");
     const wsLabel = $("ws-label");
-    if (!data.telemetry.ws_enabled) {
+    if (data.paused) {
+      dot.className = "status-dot warn";
+      wsLabel.textContent = "监控已手动停止（已静音）";
+    } else if (!data.telemetry.ws_enabled) {
       dot.className = "status-dot warn";
       wsLabel.textContent = "HTTP 轮询模式";
     } else if (data.telemetry.ws_connected) {
@@ -1075,21 +1097,7 @@
     $("kpi-dead-wrap").classList.toggle("has-alert", data.stats.queue.dead_letter > 0);
     $("kpi-reorgs").textContent = `重组 ${formatInt(data.stats.reorged_events)}`;
 
-    // Control pause button (do not clobber text while a stop/resume request is in flight)
-    const pauseBtn = $("btn-toggle-pause");
-    const pauseDesc = $("pause-desc");
-    if (pauseBtn.dataset.busy !== "1") {
-      if (data.paused) {
-        pauseBtn.textContent = "一键恢复监控";
-        pauseBtn.className = "btn btn-success";
-      } else {
-        pauseBtn.textContent = "一键停止监控";
-        pauseBtn.className = "btn btn-danger";
-      }
-    }
-    pauseDesc.textContent = data.paused
-      ? "已彻底停止链上订阅、扫块与全部 Telegram 推送（含待发队列、异常告警、定时简报与重启通知），恢复前不会再发任何消息"
-      : "当前已开启，链上捕获符合条件的转账后立即推送（点击右侧可一键停止全部监控并清空待发队列）";
+    syncPauseButtonState(data.paused);
 
     if (data.telegram_chat_id) {
       $("test-chat-desc").textContent = data.chat_id_masked
@@ -1437,6 +1445,7 @@
         if (r.is_whale) rowClasses.push("is-whale");
         const isWatched = Boolean(r.is_watched);
         if (isWatched) rowClasses.push("is-watched");
+        if (r.filtered_out) rowClasses.push("is-filtered");
         const typeCls = `badge-${escapeHtml(r.transfer_type || "unknown")}`;
         const fromLabel = r.from_label || null;
         const toLabel = r.to_label || null;
@@ -2084,8 +2093,14 @@
   }
 
   async function refreshAll(silent = false) {
-    if (state.refreshInFlight) return;
+    if (state.refreshInFlight) {
+      state.pendingRefresh = true;
+      state.pendingRefreshSilent = state.pendingRefreshSilent && silent;
+      return;
+    }
     state.refreshInFlight = true;
+    state.pendingRefresh = false;
+    state.pendingRefreshSilent = true;
     const refreshBtn = $("btn-refresh");
     if (refreshBtn) refreshBtn.classList.add("is-spinning");
     const needTransfers =
@@ -2133,6 +2148,12 @@
     } finally {
       state.refreshInFlight = false;
       if (refreshBtn) refreshBtn.classList.remove("is-spinning");
+      if (state.pendingRefresh) {
+        const nextSilent = state.pendingRefreshSilent;
+        state.pendingRefresh = false;
+        state.pendingRefreshSilent = true;
+        refreshAll(nextSilent);
+      }
     }
   }
 
@@ -2255,12 +2276,14 @@
 
   async function togglePause() {
     if (!ensureUnlocked()) return;
+    let succeeded = false;
     await withButtonBusy($("btn-toggle-pause"), "处理中...", async () => {
       const targetPaused = !state.paused;
       const ep = targetPaused ? "/api/control/stop" : "/api/control/resume";
       try {
         const res = await apiFetch(ep, { method: "POST" });
         state.paused = targetPaused;
+        succeeded = true;
         if (targetPaused) {
           const cleared = Number(res?.cleared_pending || 0);
           toast(
@@ -2272,11 +2295,15 @@
         } else {
           toast("已一键恢复实时监控与推送", "ok");
         }
-        await refreshAll(true);
       } catch (e) {
         handleControlError(e);
       }
     });
+    // Update button label & color AFTER withButtonBusy releases busy flag so it never snaps back
+    syncPauseButtonState(state.paused);
+    if (succeeded) {
+      await refreshAll(true);
+    }
   }
 
   function setFieldDirty(key, inputId, dirty) {
@@ -2297,14 +2324,31 @@
           }),
         });
         setFieldDirty("min", "input-min-amount", false);
+        const minInput = $("input-min-amount");
+        if (minInput && res.min_transfer_amount !== undefined) {
+          minInput.value = res.min_transfer_amount;
+        }
         const disp = formatThresholdDisplay(res.min_transfer_amount);
         const cleared = Number(res.cleared_overrides || 0);
+        const remaining = Array.isArray(res.remaining_overrides) ? res.remaining_overrides : [];
         if (applyAll) {
           toast(
             res.min_transfer_amount === "0"
               ? `已统一恢复全部代币全金额提醒（清除 ${cleared} 个单独覆盖）`
               : `已统一将全部代币小额过滤门槛设为 ≥ ${disp}（清除 ${cleared} 个单独覆盖）`,
             "ok"
+          );
+        } else if (res.synced_single_symbol) {
+          toast(
+            res.min_transfer_amount === "0"
+              ? `已恢复全金额提醒（已同步生效到 ${res.synced_single_symbol}）`
+              : `已更新过滤门槛为 ≥ ${disp}（已同步生效到 ${res.synced_single_symbol}）`,
+            "ok"
+          );
+        } else if (remaining.length > 0) {
+          toast(
+            `已更新全局门槛为 ${res.min_transfer_amount === "0" ? "0" : `≥ ${disp}`}；注意 ${remaining.join("、")} 仍使用单独阈值（点「统一覆盖全部」可清除）`,
+            "warn"
           );
         } else {
           toast(
@@ -2454,81 +2498,122 @@
   }
 
   async function addToken(address, triggerBtn = $("btn-add-token"), minAmount = "") {
-    if (!ensureUnlocked()) return;
+    if (!ensureUnlocked() || state.tokenOpInFlight) return;
     const addr = String(address || "").trim();
     const minStr = String(minAmount || "").trim();
     if (!addr) {
       toast("请输入 BSC ERC-20 合约地址或粘贴浏览器链接", "warn");
       return;
     }
-    await withButtonBusy(triggerBtn, "链上校验中...", async () => {
-      try {
-        const payload = { address: addr };
-        if (minStr) payload.min_transfer_amount = minStr;
-        const tok = await apiFetch("/api/control/tokens", {
-          method: "POST",
-          body: JSON.stringify(payload),
-        });
-        if (triggerBtn === $("btn-add-token")) {
-          $("input-add-token").value = "";
-          if ($("input-add-token-min")) $("input-add-token-min").value = "";
+    state.tokenOpInFlight = true;
+    const siblingBtn = $("btn-switch-token");
+    if (siblingBtn && siblingBtn !== triggerBtn) siblingBtn.disabled = true;
+    try {
+      await withButtonBusy(triggerBtn, "链上校验中...", async () => {
+        try {
+          const payload = { address: addr };
+          if (minStr) payload.min_transfer_amount = minStr;
+          const tok = await apiFetch("/api/control/tokens", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          if (triggerBtn === $("btn-add-token")) {
+            $("input-add-token").value = "";
+            if ($("input-add-token-min")) $("input-add-token-min").value = "";
+          }
+          const eff = tok.effective_min_transfer_amount || "0";
+          const minTip =
+            eff !== "0" ? `，过滤门槛 ≥ ${formatThresholdDisplay(eff)} ${tok.symbol}` : "";
+          toast(`已追加监控：${tok.symbol} (${tok.name})${minTip}，WS 已自动热更新`, "ok");
+          await refreshAll(true);
+        } catch (e) {
+          handleControlError(e);
         }
-        const eff = tok.effective_min_transfer_amount || "0";
-        const minTip =
-          eff !== "0" ? `，过滤门槛 ≥ ${formatThresholdDisplay(eff)} ${tok.symbol}` : "";
-        toast(`已追加监控：${tok.symbol} (${tok.name})${minTip}，WS 已自动热更新`, "ok");
-        await refreshAll(true);
-      } catch (e) {
-        handleControlError(e);
+      });
+    } finally {
+      state.tokenOpInFlight = false;
+      if (siblingBtn && siblingBtn !== triggerBtn && siblingBtn.dataset.busy !== "1") {
+        siblingBtn.disabled = !state.authConfigured;
       }
-    });
+    }
   }
 
   async function switchToken(address, minAmount = "", triggerBtn = $("btn-switch-token")) {
-    if (!ensureUnlocked()) return;
+    if (!ensureUnlocked() || state.tokenOpInFlight) return;
     const addr = String(address || "").trim();
     const minStr = String(minAmount || "").trim();
     if (!addr) {
       toast("请输入要切换的 BSC ERC-20 合约地址或粘贴浏览器链接", "warn");
       return;
     }
-    await withButtonBusy(triggerBtn, "无缝切换中...", async () => {
-      try {
-        const payload = { address: addr, auto_resume: true };
-        if (minStr) payload.min_transfer_amount = minStr;
-        const res = await apiFetch("/api/control/tokens/switch", {
-          method: "POST",
-          body: JSON.stringify(payload),
-        });
-        if (triggerBtn === $("btn-switch-token")) {
-          $("input-add-token").value = "";
-          if ($("input-add-token-min")) $("input-add-token-min").value = "";
+    const enabledTokens = (state.tokens || []).filter((t) => t.enabled);
+    if (enabledTokens.length > 1) {
+      const names = enabledTokens.map((t) => t.symbol).join("、");
+      const ok = await askConfirm({
+        title: "确认切换为单币监控",
+        desc: `当前同时监控 ${enabledTokens.length} 个代币（${names}）。执行「一键无缝切换」将停用其他代币并仅保留新目标（历史数据不丢失，随时可切回）。`,
+        okText: "确认切换",
+        danger: false,
+      });
+      if (!ok) return;
+    }
+
+    state.tokenOpInFlight = true;
+    const siblingBtn = $("btn-add-token");
+    if (siblingBtn && siblingBtn !== triggerBtn) siblingBtn.disabled = true;
+    try {
+      await withButtonBusy(triggerBtn, "无缝切换中...", async () => {
+        try {
+          const payload = { address: addr, auto_resume: true };
+          if (minStr) payload.min_transfer_amount = minStr;
+          const res = await apiFetch("/api/control/tokens/switch", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          if (triggerBtn === $("btn-switch-token")) {
+            $("input-add-token").value = "";
+            if ($("input-add-token-min")) $("input-add-token-min").value = "";
+          }
+          // Reset feed & summary token filters if pinned to an old disabled token
+          if (state.feedFilters.token && state.feedFilters.token !== res.address) {
+            state.feedFilters.token = "";
+            syncFeedFilterControls();
+          }
+          if (state.summaryToken && state.summaryToken !== res.address) {
+            state.summaryToken = "";
+            if ($("summary-token")) $("summary-token").value = "";
+          }
+          const eff = res.effective_min_transfer_amount || "0";
+          const headline = res.already_active
+            ? `${res.symbol} 已在监控中，配置已更新`
+            : `已无缝切换监控：${res.symbol} (${res.name})`;
+          const parts = [headline];
+          if (eff !== "0") {
+            parts.push(`过滤 ≥ ${formatThresholdDisplay(eff)} ${res.symbol}`);
+          } else {
+            parts.push("全部非零转账");
+          }
+          if (Array.isArray(res.replaced_tokens) && res.replaced_tokens.length > 0) {
+            parts.push(`已停用 ${res.replaced_tokens.join("、")}`);
+          }
+          if (Number(res.cleared_pending || 0) > 0) {
+            parts.push(`清空旧队列 ${res.cleared_pending} 条`);
+          }
+          if (res.auto_resumed) {
+            parts.push("已自动恢复推送");
+          }
+          toast(parts.join(" · "), "ok");
+          await refreshAll(true);
+        } catch (e) {
+          handleControlError(e);
         }
-        // Reset token filter if it was pinned to an old disabled token
-        if (state.feedFilters.token && state.feedFilters.token !== res.address) {
-          state.feedFilters.token = "";
-          syncFeedFilterControls();
-        }
-        const eff = res.effective_min_transfer_amount || "0";
-        const parts = [`已无缝切换监控：${res.symbol} (${res.name})`];
-        if (eff !== "0") {
-          parts.push(`过滤 ≥ ${formatThresholdDisplay(eff)} ${res.symbol}`);
-        }
-        if (Array.isArray(res.replaced_tokens) && res.replaced_tokens.length > 0) {
-          parts.push(`已停用 ${res.replaced_tokens.join("、")}`);
-        }
-        if (Number(res.cleared_pending || 0) > 0) {
-          parts.push(`清空旧队列 ${res.cleared_pending} 条`);
-        }
-        if (res.auto_resumed) {
-          parts.push("已自动恢复推送");
-        }
-        toast(parts.join(" · "), "ok");
-        await refreshAll(true);
-      } catch (e) {
-        handleControlError(e);
+      });
+    } finally {
+      state.tokenOpInFlight = false;
+      if (siblingBtn && siblingBtn !== triggerBtn && siblingBtn.dataset.busy !== "1") {
+        siblingBtn.disabled = !state.authConfigured;
       }
-    });
+    }
   }
 
   async function removeToken(addr, sym, triggerBtn = null) {
@@ -3225,7 +3310,16 @@
         } else if (action === "token-min") {
           if (!ensureUnlocked()) return;
           state.tokenMinTarget = { addr, sym: actBtn.dataset.sym || "Token" };
+          const globalMin = state.overview?.min_transfer_amount || "0";
+          const globalDesc =
+            globalMin === "0"
+              ? "0（全部非零）"
+              : `≥ ${formatThresholdDisplay(globalMin)}`;
           $("token-min-title").textContent = `设置 ${state.tokenMinTarget.sym} 小额过滤数量`;
+          if ($("token-min-desc")) {
+            $("token-min-desc").textContent =
+              `低于此数量的小额转账将自动过滤不推送（支持 1000 / 10k / 5万）。输入 0 恢复跟随全局阈值（当前全局：${globalDesc}）。`;
+          }
           $("input-token-min").value = actBtn.dataset.cur || "0";
           $("token-min-modal").classList.add("open");
           setTimeout(() => $("input-token-min").focus(), 40);

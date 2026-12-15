@@ -109,6 +109,9 @@ impl DigestScheduler {
         }
         let labels = self.monitor_state.label_map_lowercase();
         let summary = self.db.get_period_summary(24, &labels).await?;
+        if self.monitor_state.is_paused() {
+            return Ok(false);
+        }
         let html = format_period_summary(&summary, true);
         let dedupe_key = format!("digest:{date_str}:{hour:02}");
 
@@ -122,6 +125,10 @@ impl DigestScheduler {
             )
             .await?;
         if inserted {
+            if self.monitor_state.is_paused() {
+                let _ = self.db.clear_pending_notifications().await;
+                return Ok(false);
+            }
             self.wake_dispatcher.notify_one();
             info!(
                 dedupe_key = %dedupe_key,

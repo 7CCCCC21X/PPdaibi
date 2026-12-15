@@ -166,6 +166,10 @@ impl NotificationDispatcher {
             if let Some(&until) = chat_backoff_until.get(&item.chat_id) {
                 let now_check = Instant::now();
                 if now_check < until {
+                    if self.monitor_state.is_paused() {
+                        let _ = self.db.cancel_sending_notification(item.id).await;
+                        continue;
+                    }
                     let remaining_secs = (until - now_check).as_secs().max(1);
                     let next_at = Utc::now().timestamp() + remaining_secs as i64;
                     if let Err(e) = self

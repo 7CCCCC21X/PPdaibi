@@ -515,7 +515,7 @@ impl CommandHandler {
     async fn cmd_start(&self, current_chat_id: &str) -> String {
         let tokens = self.monitor_state.active_tokens();
         let paused = self.monitor_state.is_paused();
-        let min_amount = self.monitor_state.min_transfer_amount();
+        let min_amount = self.monitor_state.effective_min_display();
         let snap = self.rpc_state.snapshot();
         format!(
             "🤖 <b>BSC 链代币转账实时监控机器人</b>\n\n\
@@ -677,7 +677,7 @@ impl CommandHandler {
     async fn cmd_status(&self) -> String {
         let uptime_secs = self.started_at.elapsed().as_secs();
         let paused = self.monitor_state.is_paused();
-        let min_amount = self.monitor_state.min_transfer_amount();
+        let min_amount = self.monitor_state.effective_min_display();
         let telemetry = self.rpc_state.snapshot();
         let http_nodes = self.http_pool.node_statuses();
         let db_ok = self.db.ping().await.is_ok();
@@ -744,7 +744,7 @@ impl CommandHandler {
         };
         if let Some(latest) = tip {
             if self.db.advance_last_processed_block(latest).await.is_ok() {
-                self.rpc_state.set_last_processed_block(latest);
+                self.rpc_state.advance_last_processed_block(latest);
             }
         }
 
@@ -904,9 +904,14 @@ impl CommandHandler {
             Err(msg) => return msg,
         };
 
-        let explicit_min: Option<Option<String>> = if let Some(raw_min) = args.get(1) {
-            match normalize_decimal_string(raw_min) {
-                Ok(norm) if norm == "0" => Some(None),
+        let mut explicit_zero = false;
+        let explicit_min: Option<Option<String>> = if args.len() >= 2 {
+            let joined_min = args[1..].join("");
+            match normalize_decimal_string(&joined_min) {
+                Ok(norm) if norm == "0" => {
+                    explicit_zero = true;
+                    Some(None)
+                }
                 Ok(norm) => Some(Some(norm)),
                 Err(e) => {
                     return format!(
@@ -919,7 +924,7 @@ impl CommandHandler {
             None
         };
 
-        // 1. Validate new ERC-20 metadata BEFORE modifying DB so invalid addresses never disrupt current monitoring
+        // 1. Validate new ERC-20 metadata AND fetch current BSC tip BEFORE modifying DB or queue
         let token = match self
             .http_pool
             .fetch_token_metadata(addr, Some(admin_user_id))
@@ -933,6 +938,20 @@ impl CommandHandler {
                 );
             }
         };
+        let tip = match self.http_pool.get_block_number().await {
+            Ok(b) => {
+                self.rpc_state.update_latest_chain_block(b);
+                Some(b)
+            }
+            Err(_) => {
+                let cached = self.rpc_state.latest_chain_block();
+                (cached > 0).then_some(cached)
+            }
+        };
+
+        let was_paused = self.monitor_state.is_paused();
+        let prev_active = self.monitor_state.active_addresses();
+        let already_sole_active = prev_active.len() == 1 && prev_active[0] == addr;
 
         // 2. Atomically switch active token in DB
         let min_override_ref = explicit_min.as_ref().map(|opt| opt.as_deref());
@@ -950,6 +969,15 @@ impl CommandHandler {
             }
         };
 
+        // If user explicitly passed `0` when switching in single-token mode, also reset global
+        // threshold to `"0"` so a stale non-zero global threshold doesn't silently block the new token.
+        if explicit_zero
+            && self.monitor_state.min_transfer_amount() != "0"
+            && self.db.set_min_transfer_amount("0").await.is_ok()
+        {
+            self.monitor_state.set_min_transfer_amount("0".to_string());
+        }
+
         let stored_token = self
             .db
             .get_token(&token.address)
@@ -958,29 +986,23 @@ impl CommandHandler {
             .flatten()
             .unwrap_or(token);
 
-        // 3. Clear any pending outbox messages from previously monitored token(s)
-        let cleared_pending = self.db.clear_pending_notifications().await.unwrap_or(0);
-
-        // 4. Advance block cursor to current BSC tip so switching starts cleanly from real-time
-        let tip = match self.http_pool.get_block_number().await {
-            Ok(b) => {
-                self.rpc_state.update_latest_chain_block(b);
-                Some(b)
-            }
-            Err(_) => {
-                let cached = self.rpc_state.latest_chain_block();
-                (cached > 0).then_some(cached)
-            }
-        };
+        // 3. Advance block cursor monotonically BEFORE exposing the new token to reconciler
         if let Some(latest) = tip {
             if self.db.advance_last_processed_block(latest).await.is_ok() {
-                self.rpc_state.set_last_processed_block(latest);
+                self.rpc_state.advance_last_processed_block(latest);
             }
         }
 
-        // 5. Atomically hot-swap in-memory token registry & WebSocket subscription (single frame)
+        // 4. Atomically hot-swap in-memory token registry & WS subscription BEFORE purging pending queue
         self.monitor_state
             .replace_all_tokens(vec![stored_token.clone()]);
+
+        // 5. Clear stale pending outbox messages from old token(s) (only when replacing or resuming)
+        let cleared_pending = if !replaced.is_empty() || was_paused {
+            self.db.clear_pending_notifications().await.unwrap_or(0)
+        } else {
+            0
+        };
 
         // 6. Auto-resume if monitoring was previously stopped via /stop
         let mut auto_resumed = false;
@@ -1014,7 +1036,15 @@ impl CommandHandler {
             ),
         };
 
-        let replaced_line = if replaced.is_empty() {
+        let title = if already_sole_active {
+            "✅ <b>该代币已在监控中，配置已更新</b>"
+        } else {
+            "🔄 <b>已无缝切换监控代币</b>"
+        };
+
+        let replaced_line = if already_sole_active {
+            "• 监控目标未变，无需重启 WebSocket 订阅".to_string()
+        } else if replaced.is_empty() {
             "• 此前无其他启用代币".to_string()
         } else {
             let names = replaced
@@ -1039,20 +1069,21 @@ impl CommandHandler {
             symbol = %stored_token.symbol,
             address = %stored_token.checksum_address,
             replaced = replaced.len(),
+            already_sole_active,
             cleared_pending,
             auto_resumed,
             "Seamlessly switched monitored token via Telegram /switch"
         );
 
         format!(
-            "🔄 <b>已无缝切换监控代币</b>\n\n\
+            "{title}\n\n\
              代币名称：{}\n\
              Symbol：<b>{}</b>（Decimals: {}）\n\
              合约地址：<code>{}</code>\n\
              小额过滤：{min_line}\n\
              {replaced_line}{extra_notes}\n\
              直达：<a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a> · <a href=\"https://gmgn.ai/bsc/token/{}\">GMGN</a> · <a href=\"https://ave.ai/token/{}-bsc\">Ave.ai</a>\n\n\
-             WebSocket 订阅已热更新生效，发送 <code>/min 数量</code> 可随时调整过滤门槛。",
+             发送 <code>/min 数量</code> 可随时调整过滤门槛。",
             escape_html(&stored_token.name),
             escape_html(&stored_token.symbol),
             stored_token.decimals,
@@ -1110,8 +1141,16 @@ impl CommandHandler {
             );
         }
 
-        if args.len() == 1 {
-            let normalized = match normalize_decimal_string(args[0]) {
+        // Handle `/min 5 万` (spaced unit shorthand) as a single global amount rather than a token selector
+        let joined_all = args.join("");
+        let is_global_amount = args.len() == 1
+            || (args.len() == 2
+                && !args[0].eq_ignore_ascii_case("all")
+                && args[0] != "全部"
+                && normalize_decimal_string(&joined_all).is_ok());
+
+        if is_global_amount {
+            let normalized = match normalize_decimal_string(&joined_all) {
                 Ok(n) => n,
                 Err(e) => {
                     return format!(
@@ -1187,9 +1226,10 @@ impl CommandHandler {
             }
             reply
         } else {
+            let joined_rhs = args[1..].join("");
             // `/min all <amount>` -> set global AND clear all per-token overrides
             if args[0].eq_ignore_ascii_case("all") || args[0] == "全部" {
-                let normalized = match normalize_decimal_string(args[1]) {
+                let normalized = match normalize_decimal_string(&joined_rhs) {
                     Ok(n) => n,
                     Err(e) => return format!("❌ 数量格式无效：{}", escape_html(&e.to_string())),
                 };
@@ -1218,7 +1258,7 @@ impl CommandHandler {
                 Ok(a) => a,
                 Err(msg) => return msg,
             };
-            let normalized = match normalize_decimal_string(args[1]) {
+            let normalized = match normalize_decimal_string(&joined_rhs) {
                 Ok(n) => n,
                 Err(e) => return format!("❌ 数量格式无效：{}", escape_html(&e.to_string())),
             };
@@ -1237,8 +1277,13 @@ impl CommandHandler {
                     }
                     if normalized == "0" {
                         let global = self.monitor_state.min_transfer_amount();
+                        let extra = if global != "0" {
+                            "（如需关闭全部过滤，请发送 <code>/min all 0</code>）"
+                        } else {
+                            ""
+                        };
                         format!(
-                            "✅ 已清除代币 <b>{}</b> 的单独阈值，当前跟随全局阈值：<b>{}</b>。",
+                            "✅ 已清除代币 <b>{}</b> 的单独阈值，当前跟随全局阈值：<b>{}</b>。{extra}",
                             escape_html(&sym),
                             escape_html(&format_decimal_with_commas(&global))
                         )
@@ -1273,8 +1318,9 @@ impl CommandHandler {
             }
         };
 
-        let explicit_min: Option<Option<String>> = if let Some(raw_min) = args.get(1) {
-            match normalize_decimal_string(raw_min) {
+        let explicit_min: Option<Option<String>> = if args.len() >= 2 {
+            let joined_min = args[1..].join("");
+            match normalize_decimal_string(&joined_min) {
                 Ok(norm) if norm == "0" => Some(None),
                 Ok(norm) => Some(Some(norm)),
                 Err(e) => {
@@ -1904,6 +1950,10 @@ impl CommandHandler {
             } else {
                 return "❌ 参数格式无效。\n用法：\n• <code>/backfill 500</code> — 静默回溯最近 500 块（全部代币）\n• <code>/backfill 0x代币合约 1000</code> — 回溯指定代币最近 1,000 块\n• <code>/backfill 200 notify</code> — 回溯并同时推送 Telegram 提醒".to_string();
             }
+        }
+
+        if notify && self.monitor_state.is_paused() {
+            return "🛑 当前监控已停止，无法开启 <code>notify</code> 推送回溯。\n• 如只需补查入库（不发提醒），请去掉 <code>notify</code>（例如 <code>/backfill 500</code>）\n• 如需恢复推送，请先发送 /resume。".to_string();
         }
 
         match self

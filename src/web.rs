@@ -939,7 +939,7 @@ async fn api_control_pause(
     })?;
     st.monitor_state.set_paused(true);
     let cleared_pending = st.db.clear_pending_notifications().await.unwrap_or(0);
-    rt.check_cache.invalidate_all();
+    rt.invalidate_all();
     info!(
         cleared_pending,
         "Stopped all monitoring & notifications via Web Console"
@@ -970,7 +970,7 @@ async fn api_control_resume(
     };
     if let Some(latest) = tip {
         if st.db.advance_last_processed_block(latest).await.is_ok() {
-            st.rpc_state.set_last_processed_block(latest);
+            st.rpc_state.advance_last_processed_block(latest);
         }
     }
     st.db.set_paused(false).await.map_err(|e| {
@@ -981,7 +981,7 @@ async fn api_control_resume(
     })?;
     st.monitor_state.set_paused(false);
     st.wake_dispatcher.notify_one();
-    rt.check_cache.invalidate_all();
+    rt.invalidate_all();
     info!("Resumed monitoring & notifications via Web Console");
     Ok(Json(json!({ "ok": true, "paused": false })))
 }
@@ -1040,7 +1040,7 @@ async fn api_control_min(
         if let Ok(Some(updated)) = st.db.get_token(&key).await {
             st.monitor_state.upsert_token(updated);
         }
-        rt.check_cache.invalidate_all();
+        rt.invalidate_all();
         info!(token = %key, min = %normalized, "Updated per-token min threshold via Web Console");
         return Ok(Json(json!({
             "ok": true,
@@ -1060,25 +1060,53 @@ async fn api_control_min(
         })?;
     st.monitor_state.set_min_transfer_amount(normalized.clone());
 
-    let cleared_overrides = if body.apply_all {
-        let n = st.db.clear_all_token_min_overrides().await.unwrap_or(0);
-        st.monitor_state.clear_all_token_min_overrides();
-        n
-    } else {
-        0
-    };
+    let active = st.monitor_state.active_tokens();
+    let custom_tokens: Vec<_> = active
+        .iter()
+        .filter(|t| t.min_transfer_amount.is_some())
+        .collect();
 
-    rt.check_cache.invalidate_all();
+    let mut cleared_overrides = 0u64;
+    let mut synced_single_symbol: Option<String> = None;
+    let mut remaining_overrides: Vec<String> = Vec::new();
+
+    if body.apply_all {
+        cleared_overrides = st.db.clear_all_token_min_overrides().await.unwrap_or(0);
+        st.monitor_state.clear_all_token_min_overrides();
+    } else if active.len() == 1 && custom_tokens.len() == 1 {
+        // Mirror Telegram `/min`: in single-token mode, clear the sole active token's stale
+        // per-token override so editing the global threshold takes effect immediately.
+        let single = custom_tokens[0];
+        if st
+            .db
+            .set_token_min_amount(&single.address, None)
+            .await
+            .is_ok()
+        {
+            if let Ok(Some(updated)) = st.db.get_token(&single.address).await {
+                st.monitor_state.upsert_token(updated);
+                synced_single_symbol = Some(single.symbol.clone());
+                cleared_overrides = 1;
+            }
+        }
+    } else if !custom_tokens.is_empty() {
+        remaining_overrides = custom_tokens.iter().map(|t| t.symbol.clone()).collect();
+    }
+
+    rt.invalidate_all();
     info!(
         min = %normalized,
         apply_all = body.apply_all,
         cleared_overrides,
+        synced_single = ?synced_single_symbol,
         "Updated global min threshold via Web Console"
     );
     Ok(Json(json!({
         "ok": true,
         "min_transfer_amount": normalized,
-        "cleared_overrides": cleared_overrides
+        "cleared_overrides": cleared_overrides,
+        "synced_single_symbol": synced_single_symbol,
+        "remaining_overrides": remaining_overrides
     })))
 }
 
@@ -1160,7 +1188,7 @@ async fn api_control_add_token(
         .unwrap_or(token);
 
     st.monitor_state.upsert_token(stored_token.clone());
-    rt.check_cache.invalidate_all();
+    rt.invalidate_all();
 
     let ps = Arc::clone(st.enrichment.price_service());
     tokio::spawn(async move {
@@ -1213,23 +1241,33 @@ async fn api_control_switch_token(
             .into_iter()
             .filter(|t| t.symbol.eq_ignore_ascii_case(trimmed))
             .collect();
-        if matches.len() == 1 {
-            matches[0].parsed_address().map_err(|_| {
+        match matches.len() {
+            1 => matches[0].parsed_address().map_err(|_| {
                 (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": "无效的 BSC 合约地址" })),
                 )
-            })?
-        } else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": "无效的 BSC 合约地址，请输入完整 0x 开头的 42 位地址（或粘贴 BscScan / DexScreener / GMGN 链接）"
-                })),
-            ));
+            })?,
+            n if n > 1 => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!("匹配到 {n} 个同名代币 ({trimmed})，请直接输入完整 0x 合约地址或粘贴浏览器链接")
+                    })),
+                ));
+            }
+            _ => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "无效的 BSC 合约地址，请输入完整 0x 开头的 42 位地址（或粘贴 BscScan / DexScreener / GMGN 链接）"
+                    })),
+                ));
+            }
         }
     };
 
+    let mut explicit_zero = false;
     let explicit_min: Option<Option<String>> = match body
         .min_transfer_amount
         .as_deref()
@@ -1244,6 +1282,7 @@ async fn api_control_switch_token(
                 )
             })?;
             if norm == "0" {
+                explicit_zero = true;
                 Some(None)
             } else {
                 Some(Some(norm))
@@ -1252,7 +1291,7 @@ async fn api_control_switch_token(
         None => None,
     };
 
-    // 1. Fetch & validate on-chain ERC-20 metadata before modifying DB
+    // 1. Fetch & validate on-chain ERC-20 metadata AND latest chain tip BEFORE mutating DB or queue
     let token = st
         .http_pool
         .fetch_token_metadata(addr, None)
@@ -1265,6 +1304,20 @@ async fn api_control_switch_token(
                 })),
             )
         })?;
+    let tip = match st.http_pool.get_block_number().await {
+        Ok(b) => {
+            st.rpc_state.update_latest_chain_block(b);
+            Some(b)
+        }
+        Err(_) => {
+            let cached = st.rpc_state.latest_chain_block();
+            (cached > 0).then_some(cached)
+        }
+    };
+
+    let was_paused = st.monitor_state.is_paused();
+    let prev_active = st.monitor_state.active_addresses();
+    let already_sole_active = prev_active.len() == 1 && prev_active[0] == addr;
 
     // 2. Atomically switch active token in DB
     let min_override_ref = explicit_min.as_ref().map(|opt| opt.as_deref());
@@ -1279,6 +1332,15 @@ async fn api_control_switch_token(
             )
         })?;
 
+    // If caller explicitly passed `0` when switching in single-token mode, also reset global min
+    // to `"0"` so a stale non-zero global threshold (e.g. from a meme token) doesn't silently apply.
+    if explicit_zero
+        && st.monitor_state.min_transfer_amount() != "0"
+        && st.db.set_min_transfer_amount("0").await.is_ok()
+    {
+        st.monitor_state.set_min_transfer_amount("0".to_string());
+    }
+
     let stored_token = st
         .db
         .get_token(&token.address)
@@ -1287,29 +1349,24 @@ async fn api_control_switch_token(
         .flatten()
         .unwrap_or(token);
 
-    // 3. Clear any stale pending outbox notifications from old token(s)
-    let cleared_pending = st.db.clear_pending_notifications().await.unwrap_or(0);
-
-    // 4. Advance block cursor to current BSC tip so new token starts cleanly from real-time
-    let tip = match st.http_pool.get_block_number().await {
-        Ok(b) => {
-            st.rpc_state.update_latest_chain_block(b);
-            Some(b)
-        }
-        Err(_) => {
-            let cached = st.rpc_state.latest_chain_block();
-            (cached > 0).then_some(cached)
-        }
-    };
+    // 3. Advance block cursor monotonically BEFORE exposing the new token so reconciler never replays old blocks
     if let Some(latest) = tip {
         if st.db.advance_last_processed_block(latest).await.is_ok() {
-            st.rpc_state.set_last_processed_block(latest);
+            st.rpc_state.advance_last_processed_block(latest);
         }
     }
 
-    // 5. Atomically hot-swap in-memory registry & WebSocket subscription
+    // 4. Atomically hot-swap in-memory registry & WebSocket subscription BEFORE purging pending queue
+    //    so in-flight old-token workers stop enqueueing before the queue is cleared.
     st.monitor_state
         .replace_all_tokens(vec![stored_token.clone()]);
+
+    // 5. Clear stale pending outbox notifications when old token(s) were replaced or resuming from stop
+    let cleared_pending = if !replaced.is_empty() || was_paused {
+        st.db.clear_pending_notifications().await.unwrap_or(0)
+    } else {
+        0
+    };
 
     // 6. Auto-resume if monitoring was previously stopped (unless caller passed auto_resume: false)
     let mut auto_resumed = false;
@@ -1340,6 +1397,7 @@ async fn api_control_switch_token(
         symbol = %stored_token.symbol,
         address = %stored_token.checksum_address,
         replaced = replaced.len(),
+        already_sole_active,
         cleared_pending,
         auto_resumed,
         "Seamlessly switched monitored token via Web Console"
@@ -1355,6 +1413,7 @@ async fn api_control_switch_token(
         "min_transfer_amount": stored_token.min_transfer_amount,
         "effective_min_transfer_amount": effective_min,
         "replaced_tokens": replaced_symbols,
+        "already_active": already_sole_active,
         "cleared_pending": cleared_pending,
         "auto_resumed": auto_resumed
     })))
@@ -1391,7 +1450,7 @@ async fn api_control_remove_token(
     if st.monitor_state.active_addresses().is_empty() {
         let _ = st.db.clear_pending_notifications().await;
     }
-    rt.check_cache.invalidate_all();
+    rt.invalidate_all();
     info!(address = %key, "Disabled monitored token via Web Console");
     Ok(Json(json!({ "ok": true, "address": key })))
 }
@@ -1594,6 +1653,12 @@ async fn api_control_retry_dead(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
+    if st.monitor_state.is_paused() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "当前监控已停止，请先点击「一键恢复监控」后再重发失败通知" })),
+        ));
+    }
     let count = st
         .db
         .retry_dead_letter_notifications(&st.cfg.telegram_chat_id, st.cfg.whale_chat_id.as_deref())
@@ -1623,6 +1688,12 @@ async fn api_control_retry_single_dead(
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
+    if st.monitor_state.is_paused() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "当前监控已停止，请先点击「一键恢复监控」后再重发失败通知" })),
+        ));
+    }
     let retried = st
         .db
         .retry_single_dead_letter_notification(
@@ -2010,6 +2081,14 @@ async fn api_control_backfill(
     Json(body): Json<BackfillBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
+    if body.notify && st.monitor_state.is_paused() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "当前监控已停止，无法开启推送回溯；请使用静默回溯，或先点击「一键恢复监控」"
+            })),
+        ));
+    }
     let blocks = body.blocks.unwrap_or(500);
     if blocks == 0 || blocks > MAX_MANUAL_BACKFILL_BLOCKS {
         return Err((

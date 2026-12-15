@@ -520,7 +520,7 @@ pub async fn run_active_check(
         token_address,
         monitored_tokens: active_tokens.len(),
         paused,
-        min_transfer_amount: monitor_state.min_transfer_amount(),
+        min_transfer_amount: monitor_state.effective_min_display(),
         queue_pending: queue.pending,
         queue_sending: queue.sending,
         queue_sent: queue.sent,

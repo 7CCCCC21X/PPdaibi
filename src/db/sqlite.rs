@@ -44,6 +44,39 @@ pub async fn set_state(pool: &SqlitePool, key: &str, value: &str, now: i64) -> R
     Ok(())
 }
 
+/// Atomically advance a numeric state value (`MAX(existing, new)`) inside SQLite without
+/// read-then-write races.
+pub async fn advance_numeric_state(
+    pool: &SqlitePool,
+    key: &str,
+    value: i64,
+    now: i64,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO system_state (key, value, updated_at)
+        VALUES (?1, CAST(?2 AS TEXT), ?3)
+        ON CONFLICT (key) DO UPDATE SET
+            value = CASE
+                WHEN CAST(excluded.value AS INTEGER) > CAST(system_state.value AS INTEGER)
+                THEN excluded.value
+                ELSE system_state.value
+            END,
+            updated_at = CASE
+                WHEN CAST(excluded.value AS INTEGER) > CAST(system_state.value AS INTEGER)
+                THEN excluded.updated_at
+                ELSE system_state.updated_at
+            END
+        "#,
+    )
+    .bind(key)
+    .bind(value)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn upsert_token(pool: &SqlitePool, token: &MonitoredToken) -> Result<()> {
     sqlx::query(
         r#"
@@ -113,9 +146,9 @@ pub async fn clear_all_token_min_overrides(pool: &SqlitePool, now: i64) -> Resul
 }
 
 /// Atomically switch monitoring to a single token inside one transaction:
-/// disables all other currently enabled tokens, upserts & enables `token`, and optionally
-/// sets/clears its `min_transfer_amount` override. Returns the list of previously enabled tokens
-/// that were disabled.
+/// disables all other currently enabled tokens via `UPDATE ... RETURNING` (acquiring the WAL write
+/// lock immediately under `busy_timeout`), upserts & enables `token`, and optionally sets/clears
+/// its `min_transfer_amount` override. Returns the list of previously enabled tokens that were disabled.
 pub async fn switch_to_single_token(
     pool: &SqlitePool,
     token: &MonitoredToken,
@@ -125,20 +158,19 @@ pub async fn switch_to_single_token(
     let mut tx = pool.begin().await?;
 
     let prev_rows = sqlx::query(
-        "SELECT address, checksum_address, name, symbol, decimals, min_transfer_amount, enabled, added_by, created_at, updated_at FROM monitored_tokens WHERE enabled = 1 AND address != ?1 ORDER BY created_at ASC",
-    )
-    .bind(&token.address)
-    .fetch_all(&mut *tx)
-    .await?;
-    let replaced: Vec<MonitoredToken> = prev_rows.iter().map(map_token_row).collect();
-
-    sqlx::query(
-        "UPDATE monitored_tokens SET enabled = 0, updated_at = ?2 WHERE address != ?1 AND enabled = 1",
+        r#"
+        UPDATE monitored_tokens
+        SET enabled = 0, updated_at = ?2
+        WHERE address != ?1 AND enabled = 1
+        RETURNING address, checksum_address, name, symbol, decimals, min_transfer_amount, enabled, added_by, created_at, updated_at
+        "#,
     )
     .bind(&token.address)
     .bind(now)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    let mut replaced: Vec<MonitoredToken> = prev_rows.iter().map(map_token_row).collect();
+    replaced.sort_by_key(|t| t.created_at);
 
     sqlx::query(
         r#"

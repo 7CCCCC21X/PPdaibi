@@ -44,6 +44,33 @@ pub async fn set_state(pool: &PgPool, key: &str, value: &str, now: i64) -> Resul
     Ok(())
 }
 
+/// Atomically advance a numeric state value (`GREATEST(existing, new)`) inside PostgreSQL.
+pub async fn advance_numeric_state(pool: &PgPool, key: &str, value: i64, now: i64) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO system_state (key, value, updated_at)
+        VALUES ($1, CAST($2 AS TEXT), $3)
+        ON CONFLICT (key) DO UPDATE SET
+            value = CASE
+                WHEN CAST(EXCLUDED.value AS BIGINT) > CAST(system_state.value AS BIGINT)
+                THEN EXCLUDED.value
+                ELSE system_state.value
+            END,
+            updated_at = CASE
+                WHEN CAST(EXCLUDED.value AS BIGINT) > CAST(system_state.value AS BIGINT)
+                THEN EXCLUDED.updated_at
+                ELSE system_state.updated_at
+            END
+        "#,
+    )
+    .bind(key)
+    .bind(value)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn upsert_token(pool: &PgPool, token: &MonitoredToken) -> Result<()> {
     sqlx::query(
         r#"
@@ -112,10 +139,7 @@ pub async fn clear_all_token_min_overrides(pool: &PgPool, now: i64) -> Result<u6
     Ok(res.rows_affected())
 }
 
-/// Atomically switch monitoring to a single token inside one transaction:
-/// disables all other currently enabled tokens, upserts & enables `token`, and optionally
-/// sets/clears its `min_transfer_amount` override. Returns the list of previously enabled tokens
-/// that were disabled.
+/// Atomically switch monitoring to a single token inside one transaction.
 pub async fn switch_to_single_token(
     pool: &PgPool,
     token: &MonitoredToken,
@@ -125,20 +149,19 @@ pub async fn switch_to_single_token(
     let mut tx = pool.begin().await?;
 
     let prev_rows = sqlx::query(
-        "SELECT address, checksum_address, name, symbol, decimals, min_transfer_amount, enabled, added_by, created_at, updated_at FROM monitored_tokens WHERE enabled = TRUE AND address != $1 ORDER BY created_at ASC",
-    )
-    .bind(&token.address)
-    .fetch_all(&mut *tx)
-    .await?;
-    let replaced: Vec<MonitoredToken> = prev_rows.iter().map(map_token_row).collect();
-
-    sqlx::query(
-        "UPDATE monitored_tokens SET enabled = FALSE, updated_at = $2 WHERE address != $1 AND enabled = TRUE",
+        r#"
+        UPDATE monitored_tokens
+        SET enabled = FALSE, updated_at = $2
+        WHERE address != $1 AND enabled = TRUE
+        RETURNING address, checksum_address, name, symbol, decimals, min_transfer_amount, enabled, added_by, created_at, updated_at
+        "#,
     )
     .bind(&token.address)
     .bind(now)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    let mut replaced: Vec<MonitoredToken> = prev_rows.iter().map(map_token_row).collect();
+    replaced.sort_by_key(|t| t.created_at);
 
     sqlx::query(
         r#"

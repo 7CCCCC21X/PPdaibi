@@ -160,9 +160,13 @@ impl BlockReconciler {
         // historical transfers from the stopped period.
         if self.monitor_state.is_paused() {
             if latest_block > last_processed
-                && self.db.set_last_processed_block(latest_block).await.is_ok()
+                && self
+                    .db
+                    .advance_last_processed_block(latest_block)
+                    .await
+                    .is_ok()
             {
-                self.rpc_state.set_last_processed_block(latest_block);
+                self.rpc_state.advance_last_processed_block(latest_block);
             }
             return;
         }
@@ -175,7 +179,8 @@ impl BlockReconciler {
         };
 
         // 2. Determine block range to backfill / verify
-        let active_tokens = self.monitor_state.active_addresses();
+        let mut active_tokens = self.monitor_state.active_addresses();
+        active_tokens.sort();
         let scan_start = if let Some(reorg_from) = reorg_rescan_from {
             Some(reorg_from)
         } else if latest_block > last_processed {
@@ -212,8 +217,13 @@ impl BlockReconciler {
             if let Err(e) = self.record_canonical_tip(latest_block).await {
                 debug!(error = %e, "Failed recording canonical tip header");
             }
-            if self.db.set_last_processed_block(latest_block).await.is_ok() {
-                self.rpc_state.set_last_processed_block(latest_block);
+            if self
+                .db
+                .advance_last_processed_block(latest_block)
+                .await
+                .is_ok()
+            {
+                self.rpc_state.advance_last_processed_block(latest_block);
             }
             return;
         }
@@ -225,6 +235,12 @@ impl BlockReconciler {
 
         while cursor <= latest_block {
             if *self.shutdown_rx.borrow() || self.monitor_state.is_paused() {
+                break;
+            }
+            let mut current_tokens = self.monitor_state.active_addresses();
+            current_tokens.sort();
+            if current_tokens != active_tokens {
+                debug!("Active token set changed mid-reconcile; aborting stale catch-up window");
                 break;
             }
             let window_end = cursor
@@ -242,6 +258,18 @@ impl BlockReconciler {
                 .await
             {
                 Ok(logs) => {
+                    if *self.shutdown_rx.borrow() || self.monitor_state.is_paused() {
+                        break;
+                    }
+                    let mut post_tokens = self.monitor_state.active_addresses();
+                    post_tokens.sort();
+                    if post_tokens != active_tokens {
+                        debug!(
+                            "Active token set changed during eth_getLogs; discarding stale batch"
+                        );
+                        break;
+                    }
+
                     let inserted = stream::iter(logs)
                         .map(|log| self.processor.process_log(log))
                         .buffer_unordered(RECONCILER_LOG_CONCURRENCY)
@@ -250,13 +278,13 @@ impl BlockReconciler {
                         .await;
                     total_new_events += inserted;
 
-                    // Persist canonical tip header & advance cursor ONLY after processing all logs
+                    // Persist canonical tip header & advance cursor monotonically (never rewind after /switch or /resume)
                     let _ = self.record_canonical_tip(window_end).await;
-                    if let Err(e) = self.db.set_last_processed_block(window_end).await {
+                    if let Err(e) = self.db.advance_last_processed_block(window_end).await {
                         error!(window_end, error = %e, "Failed advancing last_processed_block");
                         break;
                     }
-                    self.rpc_state.set_last_processed_block(window_end);
+                    self.rpc_state.advance_last_processed_block(window_end);
                     if window_end == u64::MAX {
                         break;
                     }

@@ -126,6 +126,7 @@ impl MonitorState {
                 rules_map.insert(addr, r);
             }
         }
+        addrs.sort();
         let initial_ws_addrs = if runtime.paused { Vec::new() } else { addrs };
         let (tx, rx) = watch::channel(initial_ws_addrs);
         let state = Arc::new(Self {
@@ -142,6 +143,19 @@ impl MonitorState {
         (state, rx)
     }
 
+    fn sync_ws_watch(&self, mut addrs: Vec<Address>) {
+        addrs.sort();
+        addrs.dedup();
+        self.tokens_watch_tx.send_if_modified(|current| {
+            if *current == addrs {
+                false
+            } else {
+                *current = addrs;
+                true
+            }
+        });
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
     }
@@ -153,11 +167,51 @@ impl MonitorState {
         } else {
             self.tokens.read().unwrap().keys().copied().collect()
         };
-        let _ = self.tokens_watch_tx.send(ws_addrs);
+        self.sync_ws_watch(ws_addrs);
     }
 
     pub fn min_transfer_amount(&self) -> String {
         self.min_transfer_amount.read().unwrap().clone()
+    }
+
+    /// Human-friendly summary of the currently effective minimum transfer threshold.
+    /// In single-token mode with a per-token override, surfaces that token's effective threshold
+    /// instead of a misleading global `0`.
+    pub fn effective_min_display(&self) -> String {
+        let global = self.min_transfer_amount();
+        let active = self.active_tokens();
+        if active.len() == 1 {
+            let t = &active[0];
+            if let Some(custom) = t.min_transfer_amount.as_deref() {
+                return format!(
+                    "≥ {} {}（单独过滤）",
+                    crate::math::format_decimal_with_commas(custom),
+                    t.symbol
+                );
+            }
+            if global == "0" {
+                return "0（全部非零）".to_string();
+            }
+            return format!(
+                "≥ {} {}",
+                crate::math::format_decimal_with_commas(&global),
+                t.symbol
+            );
+        }
+        let custom_cnt = active
+            .iter()
+            .filter(|t| t.min_transfer_amount.is_some())
+            .count();
+        let base = if global == "0" {
+            "0（全部非零）".to_string()
+        } else {
+            format!("≥ {} 枚", crate::math::format_decimal_with_commas(&global))
+        };
+        if custom_cnt > 0 {
+            format!("{base}（另有 {custom_cnt} 币设单独阈值）")
+        } else {
+            base
+        }
     }
 
     pub fn set_min_transfer_amount(&self, amount: String) {
@@ -272,7 +326,7 @@ impl MonitorState {
                 guard.keys().copied().collect::<Vec<_>>()
             };
             if !self.is_paused() {
-                let _ = self.tokens_watch_tx.send(addrs);
+                self.sync_ws_watch(addrs);
             }
         }
     }
@@ -285,13 +339,14 @@ impl MonitorState {
             (r, list)
         };
         if removed.is_some() && !self.is_paused() {
-            let _ = self.tokens_watch_tx.send(addrs);
+            self.sync_ws_watch(addrs);
         }
         removed
     }
 
     /// Atomically replace the entire active token set in memory and issue a single WebSocket
-    /// resubscription notification (when not paused), returning the previously active tokens.
+    /// resubscription notification (when not paused and address set changed), returning the
+    /// previously active tokens.
     pub fn replace_all_tokens(&self, new_tokens: Vec<MonitoredToken>) -> Vec<MonitoredToken> {
         let (prev_tokens, new_addrs) = {
             let mut guard = self.tokens.write().unwrap();
@@ -308,7 +363,7 @@ impl MonitorState {
             (prev, list)
         };
         if !self.is_paused() {
-            let _ = self.tokens_watch_tx.send(new_addrs);
+            self.sync_ws_watch(new_addrs);
         }
         prev_tokens
     }
@@ -328,12 +383,13 @@ impl MonitorState {
 /// - Normal restart with unchanged (or unset) `TOKEN_ADDRESS`: preserves all live switches/edits
 ///   made via Telegram (`/switch`, `/add`, `/remove`) or the Web Console.
 /// - Redeploy after explicitly changing `TOKEN_ADDRESS` env var: seamlessly switches active tokens
-///   to the new env list (disabling old ones and clearing stale pending notifications).
+///   to the new env list (disabling old ones and clearing stale pending notifications), returning
+///   `Ok(true)` so startup advances `last_processed_block` to the latest chain tip.
 pub async fn sync_startup_tokens(
     db: &Database,
     http_pool: &HttpRpcPool,
     cfg: &Config,
-) -> Result<()> {
+) -> Result<bool> {
     let env_csv = if cfg.token_address_from_env {
         let mut keys: Vec<String> = cfg
             .initial_token_addresses
@@ -372,7 +428,7 @@ pub async fn sync_startup_tokens(
             db.upsert_token(&token).await?;
         }
         db.set_last_env_tokens(&env_csv).await?;
-        return Ok(());
+        return Ok(false);
     }
 
     let env_changed = if cfg.token_address_from_env {
@@ -427,7 +483,7 @@ pub async fn sync_startup_tokens(
     if last_env.as_deref() != Some(env_csv.as_str()) {
         db.set_last_env_tokens(&env_csv).await?;
     }
-    Ok(())
+    Ok(env_changed)
 }
 
 pub struct EventProcessor {
@@ -598,7 +654,12 @@ impl EventProcessor {
         let below_min = match parse_decimal_threshold_ceil_u256(&effective_min_str, token.decimals)
         {
             Ok(min_raw) => log.amount < min_raw,
-            Err(_) => false,
+            Err(e) => {
+                // If a valid numeric threshold overflows U256 (i.e. > U256::MAX), every on-chain
+                // U256 amount is strictly below it — fail CLOSED instead of leaking all transfers.
+                let msg = e.to_string();
+                msg.contains("overflow") || msg.contains("exceeds U256")
+            }
         };
         let pre_eligible = !is_ignored && (is_watched || !below_min);
         let should_enrich = pre_eligible && (!paused || suppress_telegram);
@@ -774,8 +835,10 @@ impl EventProcessor {
                     .await;
 
                 // Dual-channel routing: mirror whale / watched-wallet alerts to dedicated WHALE_CHAT_ID
+                let still_active_now = !self.monitor_state.is_paused()
+                    && self.monitor_state.get_token(&log.token_address).is_some();
                 if let (true, true, Some((_, html, _)), Some(whale_chat)) = (
-                    !self.monitor_state.is_paused(),
+                    still_active_now,
                     is_whale || is_watched,
                     notif_payload.as_ref(),
                     self.cfg.whale_chat_id.as_deref(),
@@ -795,9 +858,15 @@ impl EventProcessor {
                 }
 
                 if should_notify {
-                    if self.monitor_state.is_paused() {
-                        // Edge case: /stop arrived mid-insert after the post-enrichment pause check
-                        let _ = self.db.clear_pending_notifications().await;
+                    let post_active = !self.monitor_state.is_paused()
+                        && self.monitor_state.get_token(&log.token_address).is_some();
+                    if !post_active {
+                        // Edge case: /stop or /switch or /remove arrived mid-insert
+                        if self.monitor_state.is_paused()
+                            || self.monitor_state.active_addresses().is_empty()
+                        {
+                            let _ = self.db.clear_pending_notifications().await;
+                        }
                     } else {
                         self.wake_dispatcher.notify_one();
                     }
@@ -813,7 +882,7 @@ impl EventProcessor {
                     let _ = self.db.increment_stat("events_filtered_min", 1).await;
                 } else if !type_allowed {
                     let _ = self.db.increment_stat("events_filtered_type", 1).await;
-                } else if paused && !suppress_telegram {
+                } else if paused_now && !suppress_telegram {
                     let _ = self.db.increment_stat("events_filtered_paused", 1).await;
                 } else if should_notify {
                     let _ = self.db.increment_stat("events_notified", 1).await;
@@ -949,7 +1018,15 @@ impl EventProcessor {
         match self.db.mark_event_reorged(tx_hash, log_index).await {
             Ok(Some(ev)) => {
                 let _ = self.db.increment_stat("events_reorged", 1).await;
-                if ev.notified && self.cfg.notify_on_reorg && !self.monitor_state.is_paused() {
+                let token_active = parse_address(&ev.token_address)
+                    .ok()
+                    .and_then(|a| self.monitor_state.get_token(&a))
+                    .is_some();
+                if ev.notified
+                    && self.cfg.notify_on_reorg
+                    && !self.monitor_state.is_paused()
+                    && token_active
+                {
                     let html = format_reorg_alert(&ev);
                     let key = format!("reorg:{}:{}", ev.tx_hash, ev.log_index);
                     if let Ok(true) = self
@@ -989,7 +1066,11 @@ impl EventProcessor {
                             .invalidate(&(tx_b, ev.log_index as u32, bh_b))
                             .await;
                     }
-                    if ev.notified && self.cfg.notify_on_reorg && !paused {
+                    let token_active = parse_address(&ev.token_address)
+                        .ok()
+                        .and_then(|a| self.monitor_state.get_token(&a))
+                        .is_some();
+                    if ev.notified && self.cfg.notify_on_reorg && !paused && token_active {
                         let html = format_reorg_alert(&ev);
                         let key = format!("reorg:{}:{}", ev.tx_hash, ev.log_index);
                         if let Ok(true) = self
