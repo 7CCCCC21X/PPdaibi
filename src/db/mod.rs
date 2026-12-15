@@ -25,6 +25,7 @@ const STATE_WHALE_THRESHOLD_USD: &str = "whale_threshold_usd";
 const STATE_WHALE_THRESHOLD_AMOUNT: &str = "whale_threshold_amount";
 const STATE_NOTIFY_TYPES: &str = "notify_types";
 const STATE_DAILY_REPORT_HOURS: &str = "daily_report_hours";
+const STATE_LAST_ENV_TOKENS: &str = "last_env_token_addresses";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertTransferOutcome {
@@ -168,6 +169,14 @@ impl Database {
         self.set_state(STATE_MIN_TRANSFER_AMOUNT, amount).await
     }
 
+    pub async fn get_last_env_tokens(&self) -> Result<Option<String>> {
+        self.get_state(STATE_LAST_ENV_TOKENS).await
+    }
+
+    pub async fn set_last_env_tokens(&self, csv: &str) -> Result<()> {
+        self.set_state(STATE_LAST_ENV_TOKENS, csv).await
+    }
+
     pub async fn get_telegram_update_offset(&self) -> Result<i64> {
         Ok(self
             .get_state(STATE_TELEGRAM_UPDATE_OFFSET)
@@ -208,6 +217,30 @@ impl Database {
             }
             DbBackend::Sqlite(p) => {
                 sqlite::set_token_min_amount(p, address_lower, min_amount, now).await
+            }
+        }
+    }
+
+    pub async fn clear_all_token_min_overrides(&self) -> Result<u64> {
+        let now = Utc::now().timestamp();
+        match &self.backend {
+            DbBackend::Postgres(p) => postgres::clear_all_token_min_overrides(p, now).await,
+            DbBackend::Sqlite(p) => sqlite::clear_all_token_min_overrides(p, now).await,
+        }
+    }
+
+    pub async fn switch_to_single_token(
+        &self,
+        token: &MonitoredToken,
+        min_override: Option<Option<&str>>,
+    ) -> Result<Vec<MonitoredToken>> {
+        let now = Utc::now().timestamp();
+        match &self.backend {
+            DbBackend::Postgres(p) => {
+                postgres::switch_to_single_token(p, token, min_override, now).await
+            }
+            DbBackend::Sqlite(p) => {
+                sqlite::switch_to_single_token(p, token, min_override, now).await
             }
         }
     }

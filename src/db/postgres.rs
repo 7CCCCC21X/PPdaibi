@@ -102,6 +102,85 @@ pub async fn set_token_min_amount(
     Ok(res.rows_affected() > 0)
 }
 
+pub async fn clear_all_token_min_overrides(pool: &PgPool, now: i64) -> Result<u64> {
+    let res = sqlx::query(
+        "UPDATE monitored_tokens SET min_transfer_amount = NULL, updated_at = $1 WHERE min_transfer_amount IS NOT NULL",
+    )
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Atomically switch monitoring to a single token inside one transaction:
+/// disables all other currently enabled tokens, upserts & enables `token`, and optionally
+/// sets/clears its `min_transfer_amount` override. Returns the list of previously enabled tokens
+/// that were disabled.
+pub async fn switch_to_single_token(
+    pool: &PgPool,
+    token: &MonitoredToken,
+    min_override: Option<Option<&str>>,
+    now: i64,
+) -> Result<Vec<MonitoredToken>> {
+    let mut tx = pool.begin().await?;
+
+    let prev_rows = sqlx::query(
+        "SELECT address, checksum_address, name, symbol, decimals, min_transfer_amount, enabled, added_by, created_at, updated_at FROM monitored_tokens WHERE enabled = TRUE AND address != $1 ORDER BY created_at ASC",
+    )
+    .bind(&token.address)
+    .fetch_all(&mut *tx)
+    .await?;
+    let replaced: Vec<MonitoredToken> = prev_rows.iter().map(map_token_row).collect();
+
+    sqlx::query(
+        "UPDATE monitored_tokens SET enabled = FALSE, updated_at = $2 WHERE address != $1 AND enabled = TRUE",
+    )
+    .bind(&token.address)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO monitored_tokens
+            (address, checksum_address, name, symbol, decimals, min_transfer_amount, enabled, added_by, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8, $9)
+        ON CONFLICT (address) DO UPDATE SET
+            checksum_address = EXCLUDED.checksum_address,
+            name = EXCLUDED.name,
+            symbol = EXCLUDED.symbol,
+            decimals = EXCLUDED.decimals,
+            enabled = TRUE,
+            updated_at = EXCLUDED.updated_at
+        "#,
+    )
+    .bind(&token.address)
+    .bind(&token.checksum_address)
+    .bind(&token.name)
+    .bind(&token.symbol)
+    .bind(i16::from(token.decimals))
+    .bind(min_override.flatten().or(token.min_transfer_amount.as_deref()))
+    .bind(token.added_by)
+    .bind(token.created_at)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    if let Some(explicit_min) = min_override {
+        sqlx::query(
+            "UPDATE monitored_tokens SET min_transfer_amount = $2, updated_at = $3 WHERE address = $1",
+        )
+        .bind(&token.address)
+        .bind(explicit_min)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(replaced)
+}
+
 fn map_token_row(row: &sqlx::postgres::PgRow) -> MonitoredToken {
     let decimals: i16 = row.get("decimals");
     MonitoredToken {

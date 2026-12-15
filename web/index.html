@@ -436,16 +436,23 @@
               </div>
 
               <div class="field-group">
-                <label class="field-label" for="input-min-amount">全局最低提醒数量（枚，0 表示监控全部非零转账）</label>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
+                  <label class="field-label" for="input-min-amount" style="margin:0;">全局最低提醒数量（过滤小额转账，支持 1000 / 10k / 5万）</label>
+                  <span id="min-override-badge" class="badge badge-unknown" style="display:none;"></span>
+                </div>
                 <div class="inline-row">
-                  <input id="input-min-amount" class="input mono" type="text" placeholder="0" />
+                  <input id="input-min-amount" class="input mono" type="text" placeholder="0（或 1000 / 10k / 5万）" />
                   <button id="btn-save-min" class="btn btn-primary" type="button">保存</button>
                 </div>
-                <div class="preset-row">
-                  <button class="btn btn-sm btn-ghost preset-min" data-min="0" type="button">全部 (0)</button>
-                  <button class="btn btn-sm btn-ghost preset-min" data-min="1000" type="button">1,000</button>
-                  <button class="btn btn-sm btn-ghost preset-min" data-min="10000" type="button">10,000</button>
-                  <button class="btn btn-sm btn-ghost preset-min" data-min="100000" type="button">100,000</button>
+                <div class="preset-row" style="justify-content:space-between;align-items:center;">
+                  <div class="inline-row">
+                    <button class="btn btn-sm btn-ghost preset-min" data-min="0" type="button">全部 (0)</button>
+                    <button class="btn btn-sm btn-ghost preset-min" data-min="100" type="button">100</button>
+                    <button class="btn btn-sm btn-ghost preset-min" data-min="1000" type="button">1,000</button>
+                    <button class="btn btn-sm btn-ghost preset-min" data-min="10000" type="button">1万</button>
+                    <button class="btn btn-sm btn-ghost preset-min" data-min="100000" type="button">10万</button>
+                  </div>
+                  <button id="btn-save-min-all" class="btn btn-sm btn-ghost" type="button" style="display:none;" title="清除各代币的单独阈值覆盖，将当前全局门槛统一应用到全部监控代币">统一覆盖全部</button>
                 </div>
               </div>
 
@@ -532,16 +539,25 @@
           <div class="panel">
             <div class="panel-header">
               <div>
-                <h2 class="panel-title">监控代币管理</h2>
-                <div class="panel-sub">点击合约地址可直接打开 BscScan，下方直达 DexScreener / GMGN / Ave.ai / PancakeSwap</div>
+                <h2 class="panel-title">监控代币切换与管理</h2>
+                <div class="panel-sub">输入新合约地址（或直接粘贴 BscScan / DexScreener / GMGN 链接）即可一键无缝切换并过滤小额</div>
               </div>
               <button id="btn-backfill-all" class="btn btn-sm" type="button">回溯历史区块</button>
             </div>
             <div class="panel-body">
-              <label class="field-label" for="input-add-token">添加新的 BSC ERC-20 代币合约地址</label>
-              <div class="inline-row">
-                <input id="input-add-token" class="input mono" type="text" placeholder="输入 0x 开头的 42 位 BSC 合约地址..." />
-                <button id="btn-add-token" class="btn btn-primary" type="button">添加监控</button>
+              <div class="token-switch-box">
+                <label class="field-label" for="input-add-token">目标 BSC ERC-20 代币合约地址（支持直接粘贴浏览器/DEX 链接）</label>
+                <input id="input-add-token" class="input mono" type="text" placeholder="输入 0x... 合约地址，或粘贴 BscScan / DexScreener / GMGN 链接..." />
+                <div class="token-switch-row">
+                  <div class="token-switch-min-wrap">
+                    <label class="sub-field-label" for="input-add-token-min">过滤小额门槛（可选，支持 1000 / 10k / 5万，留空跟随全局）</label>
+                    <input id="input-add-token-min" class="input mono" type="text" placeholder="例如 1000 或 5万（留空跟随全局）" />
+                  </div>
+                  <div class="token-switch-actions">
+                    <button id="btn-switch-token" class="btn btn-primary" type="button" title="停用当前旧代币并无缝切换到此合约，自动热更新 WS 并清空旧队列">一键无缝切换</button>
+                    <button id="btn-add-token" class="btn btn-primary-soft" type="button" title="保留当前监控代币，追加同时监控此合约">追加监控</button>
+                  </div>
+                </div>
               </div>
 
               <div id="token-grid" class="token-grid">
@@ -653,12 +669,20 @@
   <!-- Per-Token Threshold Modal -->
   <div id="token-min-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="token-min-title">
     <div class="modal-dialog">
-      <h3 id="token-min-title" class="modal-title">设置代币单独阈值</h3>
-      <p id="token-min-desc" class="modal-desc">输入最低提醒代币数量（输入 0 表示恢复跟随全局阈值）。</p>
-      <input id="input-token-min" class="input mono" type="text" placeholder="例如 0 或 5000" />
+      <h3 id="token-min-title" class="modal-title">设置代币小额过滤数量</h3>
+      <p id="token-min-desc" class="modal-desc">输入最低提醒代币数量（低于此数量的小额转账将自动过滤不推送；支持 1000 / 10k / 5万，输入 0 恢复跟随全局阈值）。</p>
+      <div class="preset-row" style="margin-top:0;margin-bottom:10px;">
+        <button class="btn btn-sm btn-ghost preset-token-min" type="button" data-token-min="0">跟随全局 (0)</button>
+        <button class="btn btn-sm btn-ghost preset-token-min" type="button" data-token-min="100">100</button>
+        <button class="btn btn-sm btn-ghost preset-token-min" type="button" data-token-min="1000">1,000</button>
+        <button class="btn btn-sm btn-ghost preset-token-min" type="button" data-token-min="10000">1万</button>
+        <button class="btn btn-sm btn-ghost preset-token-min" type="button" data-token-min="100000">10万</button>
+        <button class="btn btn-sm btn-ghost preset-token-min" type="button" data-token-min="1000000">100万</button>
+      </div>
+      <input id="input-token-min" class="input mono" type="text" placeholder="例如 0、1000、10k 或 5万" />
       <div class="modal-footer">
         <button id="btn-token-min-cancel" class="btn btn-ghost" type="button">取消</button>
-        <button id="btn-token-min-save" class="btn btn-primary" type="button">保存阈值</button>
+        <button id="btn-token-min-save" class="btn btn-primary" type="button">保存过滤数量</button>
       </div>
     </div>
   </div>

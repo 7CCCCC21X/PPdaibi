@@ -13,7 +13,7 @@ use crate::types::{
     NewTransferEvent, ParsedTransferLog, TransferType, ALL_TRANSFER_TYPES,
 };
 use alloy_primitives::{Address, B256, U256};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt};
 use moka::future::Cache;
@@ -289,6 +289,145 @@ impl MonitorState {
         }
         removed
     }
+
+    /// Atomically replace the entire active token set in memory and issue a single WebSocket
+    /// resubscription notification (when not paused), returning the previously active tokens.
+    pub fn replace_all_tokens(&self, new_tokens: Vec<MonitoredToken>) -> Vec<MonitoredToken> {
+        let (prev_tokens, new_addrs) = {
+            let mut guard = self.tokens.write().unwrap();
+            let prev: Vec<MonitoredToken> = guard.values().cloned().collect();
+            guard.clear();
+            for t in new_tokens {
+                if t.enabled {
+                    if let Ok(addr) = parse_address(&t.address) {
+                        guard.insert(addr, t);
+                    }
+                }
+            }
+            let list: Vec<Address> = guard.keys().copied().collect();
+            (prev, list)
+        };
+        if !self.is_paused() {
+            let _ = self.tokens_watch_tx.send(new_addrs);
+        }
+        prev_tokens
+    }
+
+    /// Clear all per-token `min_transfer_amount` overrides in memory so every active token follows
+    /// the global `min_transfer_amount`.
+    pub fn clear_all_token_min_overrides(&self) {
+        let mut guard = self.tokens.write().unwrap();
+        for tok in guard.values_mut() {
+            tok.min_transfer_amount = None;
+        }
+    }
+}
+
+/// Smart startup synchronization between `TOKEN_ADDRESS` env var and persisted `monitored_tokens`:
+/// - Fresh database: seeds `cfg.initial_token_addresses` (env or default).
+/// - Normal restart with unchanged (or unset) `TOKEN_ADDRESS`: preserves all live switches/edits
+///   made via Telegram (`/switch`, `/add`, `/remove`) or the Web Console.
+/// - Redeploy after explicitly changing `TOKEN_ADDRESS` env var: seamlessly switches active tokens
+///   to the new env list (disabling old ones and clearing stale pending notifications).
+pub async fn sync_startup_tokens(
+    db: &Database,
+    http_pool: &HttpRpcPool,
+    cfg: &Config,
+) -> Result<()> {
+    let env_csv = if cfg.token_address_from_env {
+        let mut keys: Vec<String> = cfg
+            .initial_token_addresses
+            .iter()
+            .map(|&a| address_key(a))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys.join(",")
+    } else {
+        String::new()
+    };
+
+    let existing_tokens = db.list_all_tokens().await?;
+    let last_env = db.get_last_env_tokens().await?;
+
+    if existing_tokens.is_empty() {
+        for &addr in &cfg.initial_token_addresses {
+            info!(token = %addr.to_checksum(None), "Fetching initial ERC-20 metadata from BSC");
+            let token = http_pool
+                .fetch_token_metadata(addr, None)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed fetching ERC-20 metadata for initial token {}",
+                        addr.to_checksum(None)
+                    )
+                })?;
+            info!(
+                symbol = %token.symbol,
+                name = %token.name,
+                decimals = token.decimals,
+                address = %token.checksum_address,
+                "Registered initial monitored token"
+            );
+            db.upsert_token(&token).await?;
+        }
+        db.set_last_env_tokens(&env_csv).await?;
+        return Ok(());
+    }
+
+    let env_changed = if cfg.token_address_from_env {
+        match last_env.as_deref() {
+            Some(prev) => prev != env_csv,
+            None => {
+                // First startup after upgrading from a version without `last_env_token_addresses`:
+                // only treat as an explicit env switch if NONE of the configured env addresses
+                // have ever been seen in `monitored_tokens` (avoids clobbering live DB edits).
+                let existing_keys: HashSet<&str> =
+                    existing_tokens.iter().map(|t| t.address.as_str()).collect();
+                cfg.initial_token_addresses
+                    .iter()
+                    .all(|&a| !existing_keys.contains(address_key(a).as_str()))
+            }
+        }
+    } else {
+        false
+    };
+
+    if env_changed {
+        info!(
+            previous_env = ?last_env,
+            new_env = %env_csv,
+            "Detected TOKEN_ADDRESS env change; seamlessly syncing monitored tokens"
+        );
+        let mut fetched = Vec::with_capacity(cfg.initial_token_addresses.len());
+        for &addr in &cfg.initial_token_addresses {
+            let token = http_pool
+                .fetch_token_metadata(addr, None)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed fetching ERC-20 metadata for updated TOKEN_ADDRESS {}",
+                        addr.to_checksum(None)
+                    )
+                })?;
+            fetched.push(token);
+        }
+        let target_keys: HashSet<String> = fetched.iter().map(|t| t.address.clone()).collect();
+        for old in &existing_tokens {
+            if old.enabled && !target_keys.contains(&old.address) {
+                let _ = db.disable_token(&old.address).await;
+            }
+        }
+        for token in &fetched {
+            db.upsert_token(token).await?;
+        }
+        let _ = db.clear_pending_notifications().await;
+    }
+
+    if last_env.as_deref() != Some(env_csv.as_str()) {
+        db.set_last_env_tokens(&env_csv).await?;
+    }
+    Ok(())
 }
 
 pub struct EventProcessor {

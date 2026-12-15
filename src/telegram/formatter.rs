@@ -443,27 +443,47 @@ pub fn format_tokens_info(
     global_min: &str,
 ) -> String {
     if tokens.is_empty() {
-        return "🪙 <b>监控代币信息</b>\n\n当前没有启用的监控代币，请使用 /add 合约地址 添加。"
+        return "🪙 <b>监控代币信息</b>\n\n当前没有启用的监控代币，请发送 <code>/switch 0x合约地址 [最低数量]</code> 或 <code>/add 0x合约地址</code> 开始监控。"
             .to_string();
     }
+    let global_display = if global_min == "0" {
+        "0（全部非零转账）".to_string()
+    } else {
+        format!(
+            "≥ {} 枚（过滤小额）",
+            crate::math::format_decimal_with_commas(global_min)
+        )
+    };
     let mut out = format!(
-        "🪙 <b>当前监控代币信息（共 {} 个）</b>\n全局最低提醒数量：{}\n",
+        "🪙 <b>当前监控代币信息（共 {} 个）</b>\n全局最低提醒阈值：{}\n",
         tokens.len(),
-        escape_html(global_min)
+        escape_html(&global_display)
     );
     for (t, price, event_count) in tokens {
         let price_str = price
             .map(format_usd)
             .unwrap_or_else(|| "暂不可用".to_string());
-        let effective_min = t.min_transfer_amount.as_deref().unwrap_or(global_min);
+        let min_line = match t.min_transfer_amount.as_deref() {
+            Some(custom) => format!(
+                "≥ {} {}（单独过滤小额）",
+                crate::math::format_decimal_with_commas(custom),
+                t.symbol
+            ),
+            None if global_min == "0" => "0（跟随全局·全部非零）".to_string(),
+            None => format!(
+                "≥ {} {}（跟随全局）",
+                crate::math::format_decimal_with_commas(global_min),
+                t.symbol
+            ),
+        };
         out.push_str(&format!(
-            "\n• <b>{}</b> ({})\n  合约：<code>{}</code>\n  Decimals：{}\n  参考价格：{}\n  最低提醒阈值：{}\n  已捕获笔数：{}\n  <a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a> · <a href=\"https://gmgn.ai/bsc/token/{}\">GMGN</a> · <a href=\"https://ave.ai/token/{}-bsc\">Ave.ai</a>",
+            "\n• <b>{}</b> ({})\n  合约：<code>{}</code>\n  Decimals：{}\n  参考价格：{}\n  生效过滤阈值：{}\n  已捕获笔数：{}\n  <a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a> · <a href=\"https://gmgn.ai/bsc/token/{}\">GMGN</a> · <a href=\"https://ave.ai/token/{}-bsc\">Ave.ai</a>",
             escape_html(&t.symbol),
             escape_html(&t.name),
             escape_html(&t.checksum_address),
             t.decimals,
             escape_html(&price_str),
-            escape_html(effective_min),
+            escape_html(&min_line),
             insert_commas(&event_count.to_string()),
             escape_html(&t.checksum_address),
             escape_html(&t.checksum_address),
@@ -476,36 +496,54 @@ pub fn format_tokens_info(
 
 pub fn format_token_list(tokens: &[MonitoredToken]) -> String {
     if tokens.is_empty() {
-        return "📋 <b>监控代币列表</b>\n\n暂无监控代币。".to_string();
+        return "📋 <b>监控代币列表</b>\n\n暂无监控代币，发送 <code>/switch 0x合约地址 [最低数量]</code> 立即开始监控。".to_string();
     }
     let mut out = format!("📋 <b>所有监控代币（共 {} 个）</b>\n", tokens.len());
     for (i, t) in tokens.iter().enumerate() {
         let icon = if t.enabled {
-            "🟢"
+            "🟢 监控中"
         } else {
             "⚪️ 已停用"
         };
+        let min_tag = match t.min_transfer_amount.as_deref() {
+            Some(m) => format!(
+                " · 单独阈值 ≥ {} {}",
+                crate::math::format_decimal_with_commas(m),
+                t.symbol
+            ),
+            None => String::new(),
+        };
         out.push_str(&format!(
-            "\n{}. {icon} <b>{}</b> ({}, decimals={})\n   <code>{}</code>\n   <a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a> · <a href=\"https://gmgn.ai/bsc/token/{}\">GMGN</a>",
+            "\n{}. {icon} <b>{}</b> ({}, decimals={}){}\n   <code>{}</code>\n   <a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a> · <a href=\"https://gmgn.ai/bsc/token/{}\">GMGN</a>",
             i + 1,
             escape_html(&t.symbol),
             escape_html(&t.name),
             t.decimals,
+            escape_html(&min_tag),
             escape_html(&t.checksum_address),
             escape_html(&t.checksum_address),
             escape_html(&t.checksum_address),
             escape_html(&t.checksum_address),
         ));
     }
+    out.push_str("\n\n💡 <i>发送 <code>/switch 合约地址或Symbol [最低数量]</code> 可一键无缝切换监控目标。</i>");
     out
 }
 
 pub fn format_help_message() -> String {
     "🤖 <b>BSC 代币转账监控机器人指令帮助</b>\n\n\
-     <b>🛑 监控总开关</b>\n\
+     <b>🔄 无缝切换与小额过滤</b>\n\
+     /switch 合约地址或链接 [最低数量] — 一键无缝切换监控代币（自动停用旧币、热更新 WS、清空旧队列；支持 1000 / 10k / 5万）\n\
+     /min 1000 或 /min 5万 — 设置过滤小额的最低代币数量（/min 0 恢复全金额；/min 代币 数量 单独设置；/min all 数量 统一覆盖）\n\
      /stop — 一键彻底停止全部监控与推送（清空待发队列、取消链上订阅、静音告警/简报/重启通知）\n\
      /resume — 一键恢复实时监控与推送（从当前最新区块起监听，不补发停机期间刷屏）\n\
      /pause — 停止监控与推送（与 /stop 相同）\n\n\
+     <b>🪙 多币管理与历史回溯</b>\n\
+     /token — 查看当前监控代币详细信息、价格与生效过滤阈值\n\
+     /list — 查看所有监控代币（含已停用历史，可用 Symbol 快速切回）\n\
+     /add 合约地址 [最低数量] — 追加监控新代币（保留现有代币，支持粘贴浏览器链接）\n\
+     /remove 合约地址或Symbol — 停用指定监控代币\n\
+     /backfill [块数|代币 块数] [notify] — 手动补查历史区块（默认静默入库，上限 10,000 块）\n\n\
      <b>📊 状态与巡检</b>\n\
      /menu — 打开快捷操作菜单面板\n\
      /check — 实时检测全链路健康状态（不发测试消息）\n\
@@ -516,18 +554,11 @@ pub fn format_help_message() -> String {
      /recent — 查看最近 10 笔转账\n\
      /chatid — 查看当前会话准确 Chat ID 与通知目标配置\n\
      /start — 启动并查看机器人摘要\n\n\
-     <b>🪙 代币管理与历史回溯</b>\n\
-     /token — 查看当前监控代币详细信息与价格\n\
-     /list — 查看所有监控代币\n\
-     /add 合约地址 — 添加监控代币（自动读取名称/精度）\n\
-     /remove 合约地址 — 删除（停用）监控代币\n\
-     /backfill [块数|代币 块数] [notify] — 手动补查历史区块（默认静默入库，上限 10,000 块）\n\n\
-     <b>⚙️ 阈值、过滤与定时简报</b>\n\
-     /min 1000 或 /min 0 — 设置全局/单代币最低提醒数量\n\
+     <b>⚙️ 大额预警、类型过滤与定时简报</b>\n\
      /whale 5000 或 /whale amount 100000 — 热修改大额 USD/数量阈值（0 关闭）\n\
      /types [buy,sell,...|all] — 设置推送的交易类型过滤\n\
      /report [09,21|off] — 设置北京时间定时资金简报整点\n\n\
-     <b>🏷️ 地址簿（标签 / 重点盯盘 / 黑名单）</b>\n\
+     <b>🏷️ 地址簿（标签 / 重点盯盘 / 屏蔽）</b>\n\
      /labels — 查看全部地址规则（标签/盯盘/屏蔽）\n\
      /label 地址 备注名 — 为地址打标签（/unlabel 移除）\n\
      /watch 地址 [备注名] — 重点盯盘钱包，穿透阈值过滤（/unwatch 取消）\n\

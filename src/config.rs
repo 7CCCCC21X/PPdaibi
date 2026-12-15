@@ -1,5 +1,5 @@
 use crate::math::normalize_decimal_string;
-use crate::types::parse_address;
+use crate::types::parse_token_input_address;
 use alloy_primitives::Address;
 use anyhow::{bail, Context, Result};
 use rust_decimal::Decimal;
@@ -21,6 +21,8 @@ pub struct Config {
     pub bsc_http_rpc_urls: Vec<String>,
     pub database_url: String,
     pub initial_token_addresses: Vec<Address>,
+    /// True when `TOKEN_ADDRESS` env var was explicitly provided (not falling back to default)
+    pub token_address_from_env: bool,
     pub min_transfer_amount: String,
     pub ignore_zero_value_transfers: bool,
     pub tz: String,
@@ -135,9 +137,9 @@ impl Config {
         let database_url = req_non_empty(&get, "DATABASE_URL")?;
         validate_database_url(&database_url)?;
 
-        let token_raw = get("TOKEN_ADDRESS")
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_TOKEN_ADDRESS.to_string());
+        let raw_env_token = get("TOKEN_ADDRESS").filter(|s| !s.trim().is_empty());
+        let token_address_from_env = raw_env_token.is_some();
+        let token_raw = raw_env_token.unwrap_or_else(|| DEFAULT_TOKEN_ADDRESS.to_string());
         let initial_token_addresses = parse_address_list(&token_raw)?;
         if initial_token_addresses.is_empty() {
             bail!("TOKEN_ADDRESS must contain at least one valid BSC contract address");
@@ -261,6 +263,7 @@ impl Config {
             bsc_http_rpc_urls,
             database_url,
             initial_token_addresses,
+            token_address_from_env,
             min_transfer_amount,
             ignore_zero_value_transfers,
             tz,
@@ -341,7 +344,7 @@ fn parse_address_list(raw: &str) -> Result<Vec<Address>> {
         if trimmed.is_empty() {
             continue;
         }
-        let addr = parse_address(trimmed)?;
+        let addr = parse_token_input_address(trimmed)?;
         if seen.insert(addr) {
             out.push(addr);
         }

@@ -61,6 +61,44 @@ pub fn parse_address(s: &str) -> Result<Address> {
     Address::from_str(trimmed).with_context(|| format!("invalid BSC address: {trimmed}"))
 }
 
+/// Parse a BSC contract address from either a direct `0x...` address or a pasted explorer/DEX URL
+/// (e.g. BscScan, DexScreener, GMGN, Ave.ai, PancakeSwap).
+/// Strictly avoids slicing 64-hex tx hashes and rejects ambiguous inputs with multiple distinct addresses.
+pub fn parse_token_input_address(raw: &str) -> Result<Address> {
+    let trimmed = raw.trim();
+    if let Ok(addr) = parse_address(trimmed) {
+        return Ok(addr);
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut found: Option<Address> = None;
+    let mut i = 0usize;
+    while i + 42 <= bytes.len() {
+        if bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let hex_ok = bytes[i + 2..i + 42].iter().all(|b| b.is_ascii_hexdigit());
+            let right_ok = i + 42 == bytes.len() || !bytes[i + 42].is_ascii_hexdigit();
+            if left_ok && hex_ok && right_ok {
+                let candidate = &trimmed[i..i + 42];
+                if let Ok(addr) = Address::from_str(candidate) {
+                    if let Some(prev) = found {
+                        if prev != addr {
+                            bail!("input contains multiple distinct BSC addresses");
+                        }
+                    } else {
+                        found = Some(addr);
+                    }
+                    i += 42;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    found.ok_or_else(|| anyhow!("invalid BSC address: {trimmed}"))
+}
+
 /// Encode `balanceOf(address)` calldata.
 pub fn encode_balance_of(account: Address) -> String {
     format!(
@@ -698,5 +736,45 @@ mod tests {
             .push("0x0000000000000000000000000000000000000000000000000000000000000001".to_string());
         nft_log.data = "0x".to_string();
         assert!(parse_transfer_log(&nft_log, EventSource::Ws, 0).is_none());
+    }
+
+    #[test]
+    fn test_parse_token_input_address() {
+        let expected = address!("8888cef3923385c7f90ade66d09f41fb16668888");
+        assert_eq!(
+            parse_token_input_address("0x8888cef3923385c7f90ade66d09f41fb16668888").unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_token_input_address(
+                "https://bscscan.com/token/0x8888cef3923385c7f90ade66d09f41fb16668888"
+            )
+            .unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_token_input_address(
+                "https://ave.ai/token/0x8888cef3923385c7f90ade66d09f41fb16668888-bsc"
+            )
+            .unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_token_input_address(
+                "https://pancakeswap.finance/swap?outputCurrency=0x8888cef3923385c7f90ade66d09f41fb16668888&chain=bsc"
+            )
+            .unwrap(),
+            expected
+        );
+        // Must NOT slice a 64-hex tx hash into a 40-hex address
+        assert!(parse_token_input_address(
+            "https://bscscan.com/tx/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        )
+        .is_err());
+        // Must reject ambiguous input with 2 distinct addresses
+        assert!(parse_token_input_address(
+            "0x8888cef3923385c7f90ade66d09f41fb16668888 0x55d398326f99059ff775485246999027b3197955"
+        )
+        .is_err());
     }
 }

@@ -2,7 +2,9 @@ use crate::config::Config;
 use crate::db::Database;
 use crate::enrich::EnrichmentService;
 use crate::health::{diagnose_telegram_chat_id, run_active_check};
-use crate::math::{format_usd, insert_commas, normalize_decimal_string};
+use crate::math::{
+    format_decimal_with_commas, format_usd, insert_commas, normalize_decimal_string,
+};
 use crate::monitor::{EventProcessor, MonitorState, MAX_MANUAL_BACKFILL_BLOCKS};
 use crate::rpc::http::HttpRpcPool;
 use crate::rpc::RpcRuntimeState;
@@ -17,8 +19,10 @@ use crate::telegram::{
 };
 use crate::types::{
     address_checksum, address_key, format_daily_report_hours, format_notify_types_csv,
-    parse_address, parse_daily_report_hours, parse_notify_types, AddressRule,
+    parse_address, parse_daily_report_hours, parse_notify_types, parse_token_input_address,
+    AddressRule,
 };
+use alloy_primitives::Address;
 use chrono::Utc;
 use moka::future::Cache;
 use rust_decimal::Decimal;
@@ -385,6 +389,11 @@ impl CommandHandler {
             "/backfill" => {
                 let reply = self.cmd_backfill(&args).await;
                 self.send_reply(&chat_id_str, &reply, None).await;
+            }
+            "/switch" | "/use" | "/settoken" | "/monitor" => {
+                let reply = self.cmd_switch(&args, user.id).await;
+                let kb = build_menu_keyboard(self.monitor_state.is_paused());
+                self.send_reply(&chat_id_str, &reply, Some(kb)).await;
             }
             "/add" => {
                 let reply = self.cmd_add(&args, user.id).await;
@@ -796,12 +805,308 @@ impl CommandHandler {
         format_tokens_info(&enriched_list, &global_min)
     }
 
+    /// Resolve a user-provided token selector: supports raw `0x...` address, pasted BscScan /
+    /// DexScreener / GMGN / Ave / PancakeSwap URLs, or case-insensitive Symbol of any known token.
+    async fn resolve_token_address(&self, raw: &str) -> Result<Address, String> {
+        let trimmed = raw.trim();
+        if let Ok(addr) = parse_token_input_address(trimmed) {
+            return Ok(addr);
+        }
+        let all_tokens = self.db.list_all_tokens().await.unwrap_or_default();
+        let matches: Vec<_> = all_tokens
+            .into_iter()
+            .filter(|t| t.symbol.eq_ignore_ascii_case(trimmed))
+            .collect();
+        match matches.len() {
+            1 => matches[0]
+                .parsed_address()
+                .map_err(|_| format!("❌ 代币记录地址无效：<code>{}</code>", escape_html(trimmed))),
+            n if n > 1 => {
+                let choices = matches
+                    .iter()
+                    .map(|t| format!("• {}：<code>{}</code>", escape_html(&t.symbol), escape_html(&t.checksum_address)))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Err(format!(
+                    "⚠️ 匹配到 {n} 个同名代币，请直接指定完整合约地址：\n{choices}"
+                ))
+            }
+            _ => Err(format!(
+                "❌ 无效的 BSC 合约地址或未知代币简称：<code>{}</code>\n请提供 0x 开头的 42 位合约地址（也支持直接粘贴 BscScan / DexScreener / GMGN 链接）。",
+                escape_html(trimmed)
+            )),
+        }
+    }
+
+    /// Seamless one-step token switch: validates new ERC-20 on-chain first, atomically disables
+    /// old token(s) & enables the new one, optionally sets min amount filter, clears old pending
+    /// queue, advances block cursor to tip, hot-reloads WS subscription, and auto-resumes if stopped.
+    async fn cmd_switch(&self, args: &[&str], admin_user_id: i64) -> String {
+        if args.is_empty() {
+            let active = self.monitor_state.active_tokens();
+            let global_min = self.monitor_state.min_transfer_amount();
+            let active_lines = if active.is_empty() {
+                "• 暂无启用监控的代币".to_string()
+            } else {
+                active
+                    .iter()
+                    .map(|t| {
+                        let eff = t.min_transfer_amount.as_deref().unwrap_or(&global_min);
+                        let min_desc = if eff == "0" {
+                            "全部非零".to_string()
+                        } else {
+                            format!("≥ {}", format_decimal_with_commas(eff))
+                        };
+                        format!(
+                            "• <b>{}</b> ({min_desc})：<code>{}</code>",
+                            escape_html(&t.symbol),
+                            escape_html(&t.checksum_address)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let history_lines = self
+                .db
+                .list_all_tokens()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| !t.enabled)
+                .take(5)
+                .map(|t| {
+                    format!(
+                        "• {}：<code>{}</code>",
+                        escape_html(&t.symbol),
+                        escape_html(&t.checksum_address)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let hist_block = if history_lines.is_empty() {
+                String::new()
+            } else {
+                format!("\n\n<b>历史代币（可直接用 Symbol 切回）</b>\n{history_lines}")
+            };
+            return format!(
+                "🔄 <b>一键无缝切换监控代币</b>\n\n\
+                 <b>当前监控中</b>\n{active_lines}{hist_block}\n\n\
+                 <b>用法示例</b>\n\
+                 • <code>/switch 0x新合约地址</code> — 切换代币（自动停用旧币）\n\
+                 • <code>/switch 0x新合约地址 1000</code> — 切换并过滤 &lt;1,000 枚的小额转账\n\
+                 • <code>/switch 0x新合约地址 5万</code> — 支持 <code>k / w / 万 / m</code> 简写\n\
+                 • 也可直接粘贴 BscScan / DexScreener / GMGN 链接或历史代币 Symbol。"
+            );
+        }
+
+        let addr = match self.resolve_token_address(args[0]).await {
+            Ok(a) => a,
+            Err(msg) => return msg,
+        };
+
+        let explicit_min: Option<Option<String>> = if let Some(raw_min) = args.get(1) {
+            match normalize_decimal_string(raw_min) {
+                Ok(norm) if norm == "0" => Some(None),
+                Ok(norm) => Some(Some(norm)),
+                Err(e) => {
+                    return format!(
+                        "❌ 最低过滤数量格式无效：{}\n示例：<code>/switch 0x合约地址 1000</code>、<code>/switch 0x合约地址 5万</code> 或 <code>/switch 0x合约地址 0</code>",
+                        escape_html(&e.to_string())
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        // 1. Validate new ERC-20 metadata BEFORE modifying DB so invalid addresses never disrupt current monitoring
+        let token = match self
+            .http_pool
+            .fetch_token_metadata(addr, Some(admin_user_id))
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                return format!(
+                    "❌ 读取链上 ERC-20 代币信息失败：{}\n当前原有监控未被改动，请确认地址为有效 BSC ERC-20 合约。",
+                    escape_html(&e.to_string())
+                );
+            }
+        };
+
+        // 2. Atomically switch active token in DB
+        let min_override_ref = explicit_min.as_ref().map(|opt| opt.as_deref());
+        let replaced = match self
+            .db
+            .switch_to_single_token(&token, min_override_ref)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return format!(
+                    "❌ 切换代币失败（数据库错误）：{}",
+                    escape_html(&e.to_string())
+                );
+            }
+        };
+
+        let stored_token = self
+            .db
+            .get_token(&token.address)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(token);
+
+        // 3. Clear any pending outbox messages from previously monitored token(s)
+        let cleared_pending = self.db.clear_pending_notifications().await.unwrap_or(0);
+
+        // 4. Advance block cursor to current BSC tip so switching starts cleanly from real-time
+        let tip = match self.http_pool.get_block_number().await {
+            Ok(b) => {
+                self.rpc_state.update_latest_chain_block(b);
+                Some(b)
+            }
+            Err(_) => {
+                let cached = self.rpc_state.latest_chain_block();
+                (cached > 0).then_some(cached)
+            }
+        };
+        if let Some(latest) = tip {
+            if self.db.advance_last_processed_block(latest).await.is_ok() {
+                self.rpc_state.set_last_processed_block(latest);
+            }
+        }
+
+        // 5. Atomically hot-swap in-memory token registry & WebSocket subscription (single frame)
+        self.monitor_state
+            .replace_all_tokens(vec![stored_token.clone()]);
+
+        // 6. Auto-resume if monitoring was previously stopped via /stop
+        let mut auto_resumed = false;
+        if self.monitor_state.is_paused() && self.db.set_paused(false).await.is_ok() {
+            self.monitor_state.set_paused(false);
+            self.wake_dispatcher.notify_one();
+            auto_resumed = true;
+        }
+
+        // 7. Warm price & DEX pool cache in background
+        let price_svc = Arc::clone(self.enrichment.price_service());
+        tokio::spawn(async move {
+            let _ = price_svc.refresh_token(addr).await;
+        });
+
+        let global_min = self.monitor_state.min_transfer_amount();
+        let min_line = match stored_token.min_transfer_amount.as_deref() {
+            Some(m) => format!(
+                "≥ <b>{} {}</b>（低于此数量的小额转账已过滤）",
+                escape_html(&format_decimal_with_commas(m)),
+                escape_html(&stored_token.symbol)
+            ),
+            None if global_min == "0" => {
+                "<b>全部非零转账</b>（发送 <code>/min 1000</code> 或 <code>/min 5万</code> 可过滤小额）"
+                    .to_string()
+            }
+            None => format!(
+                "≥ <b>{} {}</b>（跟随全局阈值）",
+                escape_html(&format_decimal_with_commas(&global_min)),
+                escape_html(&stored_token.symbol)
+            ),
+        };
+
+        let replaced_line = if replaced.is_empty() {
+            "• 此前无其他启用代币".to_string()
+        } else {
+            let names = replaced
+                .iter()
+                .map(|t| format!("{} ({})", t.symbol, short_addr(&t.checksum_address)))
+                .collect::<Vec<_>>()
+                .join("、");
+            format!("• 已自动停用旧监控：{}", escape_html(&names))
+        };
+
+        let mut extra_notes = String::new();
+        if cleared_pending > 0 {
+            extra_notes.push_str(&format!(
+                "\n• 已清空旧待发队列：<b>{cleared_pending}</b> 条"
+            ));
+        }
+        if auto_resumed {
+            extra_notes.push_str("\n• 已自动恢复实时监控与推送");
+        }
+
+        info!(
+            symbol = %stored_token.symbol,
+            address = %stored_token.checksum_address,
+            replaced = replaced.len(),
+            cleared_pending,
+            auto_resumed,
+            "Seamlessly switched monitored token via Telegram /switch"
+        );
+
+        format!(
+            "🔄 <b>已无缝切换监控代币</b>\n\n\
+             代币名称：{}\n\
+             Symbol：<b>{}</b>（Decimals: {}）\n\
+             合约地址：<code>{}</code>\n\
+             小额过滤：{min_line}\n\
+             {replaced_line}{extra_notes}\n\
+             直达：<a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a> · <a href=\"https://gmgn.ai/bsc/token/{}\">GMGN</a> · <a href=\"https://ave.ai/token/{}-bsc\">Ave.ai</a>\n\n\
+             WebSocket 订阅已热更新生效，发送 <code>/min 数量</code> 可随时调整过滤门槛。",
+            escape_html(&stored_token.name),
+            escape_html(&stored_token.symbol),
+            stored_token.decimals,
+            escape_html(&stored_token.checksum_address),
+            escape_html(&stored_token.checksum_address),
+            escape_html(&stored_token.checksum_address),
+            escape_html(&stored_token.checksum_address),
+            escape_html(&stored_token.checksum_address),
+        )
+    }
+
     async fn cmd_min(&self, args: &[&str]) -> String {
         if args.is_empty() {
             let cur = self.monitor_state.min_transfer_amount();
+            let cur_disp = if cur == "0" {
+                "0（全部非零转账）".to_string()
+            } else {
+                format!("≥ {} 枚", format_decimal_with_commas(&cur))
+            };
+            let active = self.monitor_state.active_tokens();
+            let token_lines = if active.is_empty() {
+                String::new()
+            } else {
+                let rows = active
+                    .iter()
+                    .map(|t| {
+                        let eff = match t.min_transfer_amount.as_deref() {
+                            Some(v) => format!(
+                                "≥ {} {}（单独设置）",
+                                format_decimal_with_commas(v),
+                                t.symbol
+                            ),
+                            None if cur == "0" => "全部非零（跟随全局）".to_string(),
+                            None => format!(
+                                "≥ {} {}（跟随全局）",
+                                format_decimal_with_commas(&cur),
+                                t.symbol
+                            ),
+                        };
+                        format!("• <b>{}</b>：{}", escape_html(&t.symbol), escape_html(&eff))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("\n\n<b>当前代币生效阈值</b>\n{rows}")
+            };
             return format!(
-                "⚙️ 当前全局最低提醒数量：<b>{}</b>\n\n用法：\n• <code>/min 1000</code> — 设置最低提醒数量为 1,000\n• <code>/min 0</code> — 恢复全部金额提醒\n• <code>/min 合约地址 500</code> — 为指定代币单独设置阈值",
-                escape_html(&cur)
+                "💰 <b>小额转账过滤阈值</b>\n\n\
+                 全局最低提醒数量：<b>{}</b>{token_lines}\n\n\
+                 <b>用法（支持 k / w / 万 / m 简写）</b>\n\
+                 • <code>/min 1000</code> 或 <code>/min 5万</code> — 设置过滤小额门槛\n\
+                 • <code>/min 0</code> — 关闭过滤，恢复全部非零金额提醒\n\
+                 • <code>/min 代币Symbol或合约 2000</code> — 为指定代币单独设阈值\n\
+                 • <code>/min all 1000</code> — 清除单独覆盖并统一应用到全部代币",
+                escape_html(&cur_disp)
             );
         }
 
@@ -810,7 +1115,7 @@ impl CommandHandler {
                 Ok(n) => n,
                 Err(e) => {
                     return format!(
-                        "❌ 数量格式无效：{}\n示例：<code>/min 1000</code> 或 <code>/min 0</code>",
+                        "❌ 数量格式无效：{}\n示例：<code>/min 1000</code>、<code>/min 5万</code>、<code>/min 10k</code> 或 <code>/min 0</code>",
                         escape_html(&e.to_string())
                     );
                 }
@@ -820,22 +1125,98 @@ impl CommandHandler {
             }
             self.monitor_state
                 .set_min_transfer_amount(normalized.clone());
-            if normalized == "0" {
-                "✅ 已恢复<b>全部金额提醒</b>（最低提醒数量：0）。".to_string()
+
+            let active = self.monitor_state.active_tokens();
+            let custom_tokens: Vec<_> = active
+                .iter()
+                .filter(|t| t.min_transfer_amount.is_some())
+                .collect();
+
+            // In single-token mode, clear that single token's separate override so `/min <amount>`
+            // always takes effect immediately without surprising the user.
+            let mut synced_single: Option<String> = None;
+            if active.len() == 1 && custom_tokens.len() == 1 {
+                let single = custom_tokens[0];
+                if self
+                    .db
+                    .set_token_min_amount(&single.address, None)
+                    .await
+                    .is_ok()
+                {
+                    if let Ok(Some(updated)) = self.db.get_token(&single.address).await {
+                        self.monitor_state.upsert_token(updated);
+                        synced_single = Some(single.symbol.clone());
+                    }
+                }
+            }
+
+            let disp = format_decimal_with_commas(&normalized);
+            let mut reply = if normalized == "0" {
+                "✅ 已恢复<b>全部金额提醒</b>（最低提醒数量：0，不再过滤小额转账）。".to_string()
             } else {
                 format!(
-                    "✅ 已更新全局最低提醒数量为：<b>{}</b>（低于此数量的转账将不发送提醒）。",
-                    escape_html(&normalized)
+                    "✅ 已更新最低提醒数量为：<b>{} 枚</b>（低于此数量的小额转账将自动过滤不推送）。",
+                    escape_html(&disp)
                 )
+            };
+
+            if let Some(sym) = synced_single {
+                reply.push_str(&format!(
+                    "\n• 已同步生效到当前监控代币 <b>{}</b>。",
+                    escape_html(&sym)
+                ));
+            } else if active.len() > 1 && !custom_tokens.is_empty() {
+                let list = custom_tokens
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "{} ({})",
+                            t.symbol,
+                            format_decimal_with_commas(
+                                t.min_transfer_amount.as_deref().unwrap_or("0")
+                            )
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("、");
+                reply.push_str(&format!(
+                    "\n\n⚠️ 注意：以下代币仍使用单独阈值：{}。\n如需统一覆盖全部代币，请发送 <code>/min all {}</code>。",
+                    escape_html(&list),
+                    escape_html(&normalized)
+                ));
             }
+            reply
         } else {
-            // Optional per-token override: /min <contract_address> <amount>
-            let addr = match parse_address(args[0]) {
-                Ok(a) => a,
-                Err(_) => {
-                    return "❌ 合约地址格式无效。\n用法：<code>/min 1000</code> 或 <code>/min 0x合约地址 1000</code>"
-                        .to_string();
+            // `/min all <amount>` -> set global AND clear all per-token overrides
+            if args[0].eq_ignore_ascii_case("all") || args[0] == "全部" {
+                let normalized = match normalize_decimal_string(args[1]) {
+                    Ok(n) => n,
+                    Err(e) => return format!("❌ 数量格式无效：{}", escape_html(&e.to_string())),
+                };
+                if let Err(e) = self.db.set_min_transfer_amount(&normalized).await {
+                    return format!("❌ 保存配置失败：{}", escape_html(&e.to_string()));
                 }
+                let cleared = self.db.clear_all_token_min_overrides().await.unwrap_or(0);
+                self.monitor_state
+                    .set_min_transfer_amount(normalized.clone());
+                self.monitor_state.clear_all_token_min_overrides();
+                let disp = format_decimal_with_commas(&normalized);
+                return if normalized == "0" {
+                    format!(
+                        "✅ 已对<b>全部监控代币</b>恢复全金额提醒（已清除 {cleared} 个单独阈值覆盖）。"
+                    )
+                } else {
+                    format!(
+                        "✅ 已将<b>全部监控代币</b>的最低提醒数量统一设为：<b>{} 枚</b>（已清除 {cleared} 个单独阈值覆盖）。",
+                        escape_html(&disp)
+                    )
+                };
+            }
+
+            // Per-token override: `/min <Symbol|contract_address|URL> <amount>`
+            let addr = match self.resolve_token_address(args[0]).await {
+                Ok(a) => a,
+                Err(msg) => return msg,
             };
             let normalized = match normalize_decimal_string(args[1]) {
                 Ok(n) => n,
@@ -849,16 +1230,29 @@ impl CommandHandler {
             };
             match self.db.set_token_min_amount(&key, override_val).await {
                 Ok(true) => {
+                    let mut sym = short_addr(&addr.to_checksum(None));
                     if let Ok(Some(updated)) = self.db.get_token(&key).await {
+                        sym = updated.symbol.clone();
                         self.monitor_state.upsert_token(updated);
                     }
-                    format!(
-                        "✅ 已更新代币 <code>{}</code> 的最低提醒数量为：<b>{}</b>。",
-                        escape_html(&addr.to_checksum(None)),
-                        escape_html(&normalized)
-                    )
+                    if normalized == "0" {
+                        let global = self.monitor_state.min_transfer_amount();
+                        format!(
+                            "✅ 已清除代币 <b>{}</b> 的单独阈值，当前跟随全局阈值：<b>{}</b>。",
+                            escape_html(&sym),
+                            escape_html(&format_decimal_with_commas(&global))
+                        )
+                    } else {
+                        format!(
+                            "✅ 已更新代币 <b>{}</b> (<code>{}</code>) 的最低过滤数量为：<b>{} {}</b>（低于此数量的小额转账将不推送）。",
+                            escape_html(&sym),
+                            escape_html(&addr.to_checksum(None)),
+                            escape_html(&format_decimal_with_commas(&normalized)),
+                            escape_html(&sym)
+                        )
+                    }
                 }
-                Ok(false) => "❌ 未找到该监控代币，请先使用 /add 添加。".to_string(),
+                Ok(false) => "❌ 未找到该监控代币，请先使用 /switch 或 /add 添加。".to_string(),
                 Err(e) => format!("❌ 更新失败：{}", escape_html(&e.to_string())),
             }
         }
@@ -866,10 +1260,10 @@ impl CommandHandler {
 
     async fn cmd_add(&self, args: &[&str], admin_user_id: i64) -> String {
         let Some(raw_addr) = args.first() else {
-            return "❌ 请提供代币合约地址。\n示例：<code>/add 0x8888cef3923385c7f90ade66d09f41fb16668888</code>".to_string();
+            return "❌ 请提供代币合约地址（支持同时设置过滤小额阈值）。\n示例：\n• <code>/add 0x8888cef3923385c7f90ade66d09f41fb16668888</code>\n• <code>/add 0x8888cef3923385c7f90ade66d09f41fb16668888 1000</code>\n• 如需替换当前代币请用 <code>/switch 0x新合约地址 [最低数量]</code>".to_string();
         };
 
-        let addr = match parse_address(raw_addr) {
+        let addr = match parse_token_input_address(raw_addr) {
             Ok(a) => a,
             Err(_) => {
                 return format!(
@@ -877,6 +1271,21 @@ impl CommandHandler {
                     escape_html(raw_addr)
                 );
             }
+        };
+
+        let explicit_min: Option<Option<String>> = if let Some(raw_min) = args.get(1) {
+            match normalize_decimal_string(raw_min) {
+                Ok(norm) if norm == "0" => Some(None),
+                Ok(norm) => Some(Some(norm)),
+                Err(e) => {
+                    return format!(
+                        "❌ 最低数量格式无效：{}\n示例：<code>/add 0x合约地址 1000</code> 或 <code>/add 0x合约地址 5万</code>",
+                        escape_html(&e.to_string())
+                    );
+                }
+            }
+        } else {
+            None
         };
 
         let token = match self
@@ -897,6 +1306,13 @@ impl CommandHandler {
             return format!("❌ 保存代币到数据库失败：{}", escape_html(&e.to_string()));
         }
 
+        if let Some(opt_min) = explicit_min {
+            let _ = self
+                .db
+                .set_token_min_amount(&token.address, opt_min.as_deref())
+                .await;
+        }
+
         // Re-read persisted row so re-enabling an existing token preserves its per-token min_transfer_amount.
         let stored_token = self
             .db
@@ -915,17 +1331,38 @@ impl CommandHandler {
             let _ = price_svc.refresh_token(addr).await;
         });
 
+        let global_min = self.monitor_state.min_transfer_amount();
+        let min_line = match stored_token.min_transfer_amount.as_deref() {
+            Some(m) => format!(
+                "≥ {} {}（单独过滤小额）",
+                format_decimal_with_commas(m),
+                stored_token.symbol
+            ),
+            None if global_min == "0" => "全部非零（跟随全局）".to_string(),
+            None => format!(
+                "≥ {} {}（跟随全局）",
+                format_decimal_with_commas(&global_min),
+                stored_token.symbol
+            ),
+        };
+        let pause_tip = if self.monitor_state.is_paused() {
+            "\n\n⚠️ 当前处于已停止状态，发送 /resume 后开始推送。"
+        } else {
+            "\n\nWebSocket 实时订阅已自动热更新生效。"
+        };
+
         format!(
             "✅ <b>已添加并启用监控代币</b>\n\n\
              代币名称：{}\n\
              Symbol：<b>{}</b>\n\
              Decimals：{}\n\
+             小额过滤：{}\n\
              合约地址：<code>{}</code>\n\
-             直达：<a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a> · <a href=\"https://gmgn.ai/bsc/token/{}\">GMGN</a>\n\n\
-             WebSocket 实时订阅已自动热更新生效。",
+             直达：<a href=\"https://bscscan.com/token/{}\">BscScan</a> · <a href=\"https://dexscreener.com/bsc/{}\">DexScreener</a> · <a href=\"https://gmgn.ai/bsc/token/{}\">GMGN</a>{pause_tip}",
             escape_html(&stored_token.name),
             escape_html(&stored_token.symbol),
             stored_token.decimals,
+            escape_html(&min_line),
             escape_html(&stored_token.checksum_address),
             escape_html(&stored_token.checksum_address),
             escape_html(&stored_token.checksum_address),
@@ -935,30 +1372,29 @@ impl CommandHandler {
 
     async fn cmd_remove(&self, args: &[&str]) -> String {
         let Some(raw_addr) = args.first() else {
-            return "❌ 请提供要删除的代币合约地址。\n示例：<code>/remove 0x...</code>".to_string();
+            return "❌ 请提供要停用的代币合约地址或 Symbol。\n示例：<code>/remove 0x...</code> 或 <code>/remove USDT</code>".to_string();
         };
 
-        let addr = match parse_address(raw_addr) {
+        let addr = match self.resolve_token_address(raw_addr).await {
             Ok(a) => a,
-            Err(_) => {
-                return format!(
-                    "❌ 无效的 BSC 合约地址：<code>{}</code>",
-                    escape_html(raw_addr)
-                );
-            }
+            Err(msg) => return msg,
         };
 
         let key = address_key(addr);
         match self.db.disable_token(&key).await {
             Ok(true) => {
                 let removed = self.monitor_state.remove_token(addr);
+                if self.monitor_state.active_addresses().is_empty() {
+                    let _ = self.db.clear_pending_notifications().await;
+                }
                 let sym = removed
                     .map(|t| t.symbol)
                     .unwrap_or_else(|| "Token".to_string());
                 format!(
-                    "🗑 <b>已停止监控代币 {}</b>\n合约：<code>{}</code>\n\nWebSocket 实时订阅已自动更新（历史记录保留在数据库中）。",
+                    "🗑 <b>已停止监控代币 {}</b>\n合约：<code>{}</code>\n\nWebSocket 实时订阅已自动更新（历史记录保留在数据库中，发送 <code>/switch {}</code> 可随时切回）。",
                     escape_html(&sym),
                     escape_html(&addr.to_checksum(None)),
+                    escape_html(&sym),
                 )
             }
             Ok(false) => format!(

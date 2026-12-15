@@ -16,8 +16,8 @@ use bsc_token_monitor::telegram::dispatcher::NotificationDispatcher;
 use bsc_token_monitor::telegram::formatter::format_startup_message;
 use bsc_token_monitor::telegram::TelegramClient;
 use bsc_token_monitor::types::{
-    address_key, format_daily_report_hours, format_notify_types_csv, parse_daily_report_hours,
-    parse_hex_u64, parse_notify_types, RecentBlockRecord,
+    format_daily_report_hours, format_notify_types_csv, parse_daily_report_hours, parse_hex_u64,
+    parse_notify_types, RecentBlockRecord,
 };
 use chrono::Utc;
 use std::sync::Arc;
@@ -61,30 +61,8 @@ async fn main() -> Result<()> {
         "Verified BSC RPC chain ID"
     );
 
-    // 3. Seed initial configured token(s) without overwriting tokens explicitly disabled via /remove
-    for &addr in &cfg.initial_token_addresses {
-        let key = address_key(addr);
-        if db.get_token(&key).await?.is_none() {
-            info!(token = %addr.to_checksum(None), "Fetching initial ERC-20 metadata from BSC");
-            let token = http_pool
-                .fetch_token_metadata(addr, None)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed fetching ERC-20 metadata for initial token {}",
-                        addr.to_checksum(None)
-                    )
-                })?;
-            info!(
-                symbol = %token.symbol,
-                name = %token.name,
-                decimals = token.decimals,
-                address = %token.checksum_address,
-                "Registered initial monitored token"
-            );
-            db.upsert_token(&token).await?;
-        }
-    }
+    // 3. Seed or seamlessly sync initial configured token(s) without overwriting live switches
+    bsc_token_monitor::monitor::sync_startup_tokens(&db, &http_pool, &cfg).await?;
 
     // 4. Load persisted state (paused, thresholds, type filter, digest schedule, address rules, tokens)
     let paused = db.is_paused().await?;

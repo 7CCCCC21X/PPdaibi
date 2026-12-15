@@ -249,15 +249,56 @@ pub fn parse_decimal_threshold_ceil_u256(input: &str, decimals: u8) -> Result<U2
     Ok(total)
 }
 
-/// Normalize and validate a non-negative decimal threshold string (e.g. for `/min`).
+/// Format a normalized decimal string (e.g. `"10000.5"`) with thousand separators (`"10,000.5"`).
+pub fn format_decimal_with_commas(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((int_part, frac_part)) = trimmed.split_once('.') {
+        format!("{}.{}", insert_commas(int_part), frac_part)
+    } else {
+        insert_commas(trimmed)
+    }
+}
+
+/// Normalize and validate a non-negative decimal threshold string (e.g. for `/min`, `/switch`, `/add`).
+/// Supports thousand separators (`,`, `_`) and exact shorthand unit suffixes:
+/// - `k` / `K` / `千` (×1,000)
+/// - `w` / `W` / `万` (×10,000)
+/// - `m` / `M` / `百万` (×1,000,000)
+/// - `亿` (×100,000,000)
+/// - `b` / `B` (×1,000,000,000)
 pub fn normalize_decimal_string(input: &str) -> Result<String> {
-    let cleaned: String = input
+    let raw = input.trim();
+    if raw.is_empty() {
+        bail!("empty decimal string");
+    }
+
+    let (num_slice, shift_right): (&str, usize) = if let Some(s) = raw.strip_suffix("百万") {
+        (s, 6)
+    } else if let Some(s) = raw.strip_suffix('千') {
+        (s, 3)
+    } else if let Some(s) = raw.strip_suffix('万') {
+        (s, 4)
+    } else if let Some(s) = raw.strip_suffix('亿') {
+        (s, 8)
+    } else if let Some(s) = raw.strip_suffix(['k', 'K']) {
+        (s, 3)
+    } else if let Some(s) = raw.strip_suffix(['w', 'W']) {
+        (s, 4)
+    } else if let Some(s) = raw.strip_suffix(['m', 'M']) {
+        (s, 6)
+    } else if let Some(s) = raw.strip_suffix(['b', 'B']) {
+        (s, 9)
+    } else {
+        (raw, 0)
+    };
+
+    let cleaned: String = num_slice
         .trim()
         .chars()
         .filter(|&c| c != ',' && c != '_')
         .collect();
     if cleaned.is_empty() {
-        bail!("empty decimal string");
+        bail!("no digits provided");
     }
     if cleaned.starts_with('-') {
         bail!("negative value not allowed");
@@ -280,9 +321,23 @@ pub fn normalize_decimal_string(input: &str) -> Result<String> {
         bail!("invalid fractional digits");
     }
 
-    let int_norm = int_part.trim_start_matches('0');
+    let (shifted_int, shifted_frac) = if shift_right == 0 {
+        (int_part.to_string(), frac.to_string())
+    } else if frac.len() >= shift_right {
+        (
+            format!("{int_part}{}", &frac[..shift_right]),
+            frac[shift_right..].to_string(),
+        )
+    } else {
+        (
+            format!("{int_part}{frac}{}", "0".repeat(shift_right - frac.len())),
+            String::new(),
+        )
+    };
+
+    let int_norm = shifted_int.trim_start_matches('0');
     let int_norm = if int_norm.is_empty() { "0" } else { int_norm };
-    let frac_norm = frac.trim_end_matches('0');
+    let frac_norm = shifted_frac.trim_end_matches('0');
     if int_norm.len() > 58 {
         bail!("integer part exceeds maximum supported 58 digits");
     }
@@ -415,5 +470,29 @@ mod tests {
 
         let dust_usd = Decimal::from_str("0.0000001").unwrap();
         assert_eq!(format_usd(dust_usd), "<$0.000001");
+    }
+
+    #[test]
+    fn test_normalize_decimal_shorthand_and_formatting() {
+        assert_eq!(normalize_decimal_string("0").unwrap(), "0");
+        assert_eq!(normalize_decimal_string("0k").unwrap(), "0");
+        assert_eq!(normalize_decimal_string("1,000.50").unwrap(), "1000.5");
+        assert_eq!(normalize_decimal_string("2.5k").unwrap(), "2500");
+        assert_eq!(normalize_decimal_string("1.5千").unwrap(), "1500");
+        assert_eq!(normalize_decimal_string("5w").unwrap(), "50000");
+        assert_eq!(normalize_decimal_string("1.25万").unwrap(), "12500");
+        assert_eq!(normalize_decimal_string("0.5M").unwrap(), "500000");
+        assert_eq!(normalize_decimal_string("2百万").unwrap(), "2000000");
+        assert_eq!(normalize_decimal_string("0.5亿").unwrap(), "50000000");
+        assert_eq!(normalize_decimal_string("0.25B").unwrap(), "250000000");
+        assert_eq!(normalize_decimal_string("0.0001k").unwrap(), "0.1");
+        assert_eq!(format_decimal_with_commas("12500.5"), "12,500.5");
+        assert_eq!(format_decimal_with_commas("0"), "0");
+
+        assert!(normalize_decimal_string("").is_err());
+        assert!(normalize_decimal_string("k").is_err());
+        assert!(normalize_decimal_string("万").is_err());
+        assert!(normalize_decimal_string("-10k").is_err());
+        assert!(normalize_decimal_string("10x").is_err());
     }
 }

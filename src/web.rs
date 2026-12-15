@@ -10,8 +10,9 @@ use crate::telegram::formatter::{
 use crate::telegram::TelegramSendOutcome;
 use crate::types::{
     address_checksum, address_key, format_daily_report_hours, format_notify_types_csv,
-    parse_address, parse_daily_report_hours, parse_notify_types, AddressRule, PeriodSummary,
-    StatsSummary, TransferQueryFilter, TransferType, ALL_TRANSFER_TYPES, BSC_CHAIN_ID,
+    parse_address, parse_daily_report_hours, parse_notify_types, parse_token_input_address,
+    AddressRule, PeriodSummary, StatsSummary, TransferQueryFilter, TransferType,
+    ALL_TRANSFER_TYPES, BSC_CHAIN_ID,
 };
 use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -279,6 +280,7 @@ pub fn build_web_routes() -> Router<HealthState> {
         )
         .route("/api/control/backfill", post(api_control_backfill))
         .route("/api/control/tokens", post(api_control_add_token))
+        .route("/api/control/tokens/switch", post(api_control_switch_token))
         .route(
             "/api/control/tokens/{address}",
             delete(api_control_remove_token),
@@ -585,6 +587,8 @@ struct TokenView {
     symbol: String,
     decimals: u8,
     min_transfer_amount: Option<String>,
+    effective_min_transfer_amount: String,
+    uses_custom_min: bool,
     enabled: bool,
     price_usd: Option<String>,
     price_updated_at: Option<i64>,
@@ -603,6 +607,7 @@ async fn api_tokens(
     })?;
 
     let counts_by_token = st.db.count_events_by_token().await.unwrap_or_default();
+    let global_min = st.monitor_state.min_transfer_amount();
     let now_secs = Utc::now().timestamp();
 
     let market_futs = tokens.iter().map(|t| {
@@ -629,6 +634,11 @@ async fn api_tokens(
         .map(|(t, (price_usd, price_updated_at))| {
             let price_age_secs = price_updated_at.map(|ts| now_secs.saturating_sub(ts).max(0));
             let event_count = counts_by_token.get(&t.address).copied().unwrap_or(0);
+            let uses_custom_min = t.min_transfer_amount.is_some();
+            let effective_min_transfer_amount = t
+                .min_transfer_amount
+                .clone()
+                .unwrap_or_else(|| global_min.clone());
             TokenView {
                 address: t.address,
                 checksum_address: t.checksum_address,
@@ -636,6 +646,8 @@ async fn api_tokens(
                 symbol: t.symbol,
                 decimals: t.decimals,
                 min_transfer_amount: t.min_transfer_amount,
+                effective_min_transfer_amount,
+                uses_custom_min,
                 enabled: t.enabled,
                 price_usd,
                 price_updated_at,
@@ -978,6 +990,8 @@ async fn api_control_resume(
 struct SetMinBody {
     amount: String,
     token_address: Option<String>,
+    #[serde(default)]
+    apply_all: bool,
 }
 
 async fn api_control_min(
@@ -990,12 +1004,12 @@ async fn api_control_min(
     let normalized = normalize_decimal_string(&body.amount).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("数量格式无效: {e}") })),
+            Json(json!({ "error": format!("数量格式无效: {e}（支持如 1000、10k、5万、0）") })),
         )
     })?;
 
     if let Some(raw_addr) = body.token_address.filter(|s| !s.trim().is_empty()) {
-        let addr = parse_address(&raw_addr).map_err(|_| {
+        let addr = parse_token_input_address(&raw_addr).map_err(|_| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "代币合约地址格式无效" })),
@@ -1045,17 +1059,34 @@ async fn api_control_min(
             )
         })?;
     st.monitor_state.set_min_transfer_amount(normalized.clone());
+
+    let cleared_overrides = if body.apply_all {
+        let n = st.db.clear_all_token_min_overrides().await.unwrap_or(0);
+        st.monitor_state.clear_all_token_min_overrides();
+        n
+    } else {
+        0
+    };
+
     rt.check_cache.invalidate_all();
-    info!(min = %normalized, "Updated global min threshold via Web Console");
+    info!(
+        min = %normalized,
+        apply_all = body.apply_all,
+        cleared_overrides,
+        "Updated global min threshold via Web Console"
+    );
     Ok(Json(json!({
         "ok": true,
-        "min_transfer_amount": normalized
+        "min_transfer_amount": normalized,
+        "cleared_overrides": cleared_overrides
     })))
 }
 
 #[derive(Deserialize)]
 struct AddTokenBody {
     address: String,
+    #[serde(default)]
+    min_transfer_amount: Option<String>,
 }
 
 async fn api_control_add_token(
@@ -1065,12 +1096,34 @@ async fn api_control_add_token(
     Json(body): Json<AddTokenBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
-    let addr = parse_address(&body.address).map_err(|_| {
+    let addr = parse_token_input_address(&body.address).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "无效的 BSC 合约地址，请输入完整 0x 开头的 42 位地址" })),
+            Json(json!({ "error": "无效的 BSC 合约地址，请输入完整 0x 开头的 42 位地址（或粘贴 BscScan / DexScreener / GMGN 链接）" })),
         )
     })?;
+
+    let explicit_min: Option<Option<String>> = match body
+        .min_transfer_amount
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_min) => {
+            let norm = normalize_decimal_string(raw_min).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("过滤小额数量格式无效: {e}") })),
+                )
+            })?;
+            if norm == "0" {
+                Some(None)
+            } else {
+                Some(Some(norm))
+            }
+        }
+        None => None,
+    };
 
     let token = st
         .http_pool
@@ -1090,6 +1143,13 @@ async fn api_control_add_token(
         )
     })?;
 
+    if let Some(opt_min) = explicit_min {
+        let _ = st
+            .db
+            .set_token_min_amount(&token.address, opt_min.as_deref())
+            .await;
+    }
+
     // Re-read persisted row so re-enabling a previously disabled token preserves per-token min_transfer_amount.
     let stored_token = st
         .db
@@ -1107,6 +1167,12 @@ async fn api_control_add_token(
         let _ = ps.refresh_token(addr).await;
     });
 
+    let global_min = st.monitor_state.min_transfer_amount();
+    let effective_min = stored_token
+        .min_transfer_amount
+        .clone()
+        .unwrap_or(global_min);
+
     info!(symbol = %stored_token.symbol, address = %stored_token.checksum_address, "Added monitored token via Web Console");
     Ok(Json(json!({
         "ok": true,
@@ -1115,7 +1181,182 @@ async fn api_control_add_token(
         "name": stored_token.name,
         "symbol": stored_token.symbol,
         "decimals": stored_token.decimals,
-        "min_transfer_amount": stored_token.min_transfer_amount
+        "min_transfer_amount": stored_token.min_transfer_amount,
+        "effective_min_transfer_amount": effective_min
+    })))
+}
+
+#[derive(Deserialize)]
+struct SwitchTokenBody {
+    address: String,
+    #[serde(default)]
+    min_transfer_amount: Option<String>,
+    #[serde(default)]
+    auto_resume: Option<bool>,
+}
+
+async fn api_control_switch_token(
+    State(st): State<HealthState>,
+    Extension(rt): Extension<Arc<WebRuntime>>,
+    headers: HeaderMap,
+    Json(body): Json<SwitchTokenBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    verify_admin(&headers, st.cfg.web_admin_token.as_deref(), &rt)?;
+
+    let trimmed = body.address.trim();
+    let addr = if let Ok(a) = parse_token_input_address(trimmed) {
+        a
+    } else {
+        // Also allow switching by known token Symbol
+        let all_tokens = st.db.list_all_tokens().await.unwrap_or_default();
+        let matches: Vec<_> = all_tokens
+            .into_iter()
+            .filter(|t| t.symbol.eq_ignore_ascii_case(trimmed))
+            .collect();
+        if matches.len() == 1 {
+            matches[0].parsed_address().map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "无效的 BSC 合约地址" })),
+                )
+            })?
+        } else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "无效的 BSC 合约地址，请输入完整 0x 开头的 42 位地址（或粘贴 BscScan / DexScreener / GMGN 链接）"
+                })),
+            ));
+        }
+    };
+
+    let explicit_min: Option<Option<String>> = match body
+        .min_transfer_amount
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_min) => {
+            let norm = normalize_decimal_string(raw_min).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("过滤小额数量格式无效: {e}（支持如 1000、10k、5万、0）") })),
+                )
+            })?;
+            if norm == "0" {
+                Some(None)
+            } else {
+                Some(Some(norm))
+            }
+        }
+        None => None,
+    };
+
+    // 1. Fetch & validate on-chain ERC-20 metadata before modifying DB
+    let token = st
+        .http_pool
+        .fetch_token_metadata(addr, None)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("读取链上 ERC-20 代币信息失败（原有监控未被改动）: {e}")
+                })),
+            )
+        })?;
+
+    // 2. Atomically switch active token in DB
+    let min_override_ref = explicit_min.as_ref().map(|opt| opt.as_deref());
+    let replaced = st
+        .db
+        .switch_to_single_token(&token, min_override_ref)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("切换监控代币失败: {e}") })),
+            )
+        })?;
+
+    let stored_token = st
+        .db
+        .get_token(&token.address)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(token);
+
+    // 3. Clear any stale pending outbox notifications from old token(s)
+    let cleared_pending = st.db.clear_pending_notifications().await.unwrap_or(0);
+
+    // 4. Advance block cursor to current BSC tip so new token starts cleanly from real-time
+    let tip = match st.http_pool.get_block_number().await {
+        Ok(b) => {
+            st.rpc_state.update_latest_chain_block(b);
+            Some(b)
+        }
+        Err(_) => {
+            let cached = st.rpc_state.latest_chain_block();
+            (cached > 0).then_some(cached)
+        }
+    };
+    if let Some(latest) = tip {
+        if st.db.advance_last_processed_block(latest).await.is_ok() {
+            st.rpc_state.set_last_processed_block(latest);
+        }
+    }
+
+    // 5. Atomically hot-swap in-memory registry & WebSocket subscription
+    st.monitor_state
+        .replace_all_tokens(vec![stored_token.clone()]);
+
+    // 6. Auto-resume if monitoring was previously stopped (unless caller passed auto_resume: false)
+    let mut auto_resumed = false;
+    if body.auto_resume.unwrap_or(true)
+        && st.monitor_state.is_paused()
+        && st.db.set_paused(false).await.is_ok()
+    {
+        st.monitor_state.set_paused(false);
+        st.wake_dispatcher.notify_one();
+        auto_resumed = true;
+    }
+
+    rt.invalidate_all();
+
+    let ps = Arc::clone(st.enrichment.price_service());
+    tokio::spawn(async move {
+        let _ = ps.refresh_token(addr).await;
+    });
+
+    let global_min = st.monitor_state.min_transfer_amount();
+    let effective_min = stored_token
+        .min_transfer_amount
+        .clone()
+        .unwrap_or(global_min);
+    let replaced_symbols: Vec<String> = replaced.iter().map(|t| t.symbol.clone()).collect();
+
+    info!(
+        symbol = %stored_token.symbol,
+        address = %stored_token.checksum_address,
+        replaced = replaced.len(),
+        cleared_pending,
+        auto_resumed,
+        "Seamlessly switched monitored token via Web Console"
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "address": stored_token.address,
+        "checksum_address": stored_token.checksum_address,
+        "name": stored_token.name,
+        "symbol": stored_token.symbol,
+        "decimals": stored_token.decimals,
+        "min_transfer_amount": stored_token.min_transfer_amount,
+        "effective_min_transfer_amount": effective_min,
+        "replaced_tokens": replaced_symbols,
+        "cleared_pending": cleared_pending,
+        "auto_resumed": auto_resumed
     })))
 }
 
@@ -1147,6 +1388,9 @@ async fn api_control_remove_token(
         ));
     }
     st.monitor_state.remove_token(addr);
+    if st.monitor_state.active_addresses().is_empty() {
+        let _ = st.db.clear_pending_notifications().await;
+    }
     rt.check_cache.invalidate_all();
     info!(address = %key, "Disabled monitored token via Web Console");
     Ok(Json(json!({ "ok": true, "address": key })))

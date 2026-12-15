@@ -747,6 +747,7 @@
       "btn-backfill-all",
       "input-min-amount",
       "btn-save-min",
+      "btn-save-min-all",
       "input-whale-usd",
       "input-whale-amount",
       "btn-save-whale",
@@ -755,6 +756,8 @@
       "btn-save-report",
       "input-test-chat-id",
       "input-add-token",
+      "input-add-token-min",
+      "btn-switch-token",
       "btn-add-token",
     ].forEach((id) => {
       const el = $(id);
@@ -1064,7 +1067,7 @@
     if (notifyDot) {
       notifyDot.className = data.paused ? "status-dot warn" : "status-dot ok";
     }
-    $("kpi-min-amount").textContent = data.min_transfer_amount || "0";
+    syncKpiMinAmount();
 
     $("kpi-queue-sent").textContent = formatInt(data.stats.notifications_sent);
     $("kpi-queue-pending").textContent = formatInt(data.stats.queue.pending);
@@ -1190,12 +1193,57 @@
     }
   }
 
+  function formatThresholdDisplay(raw) {
+    const s = String(raw ?? "0").trim();
+    if (!s || s === "0") return "0";
+    const [intPart, fracPart] = s.split(".");
+    const withCommas = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    return fracPart ? `${withCommas}.${fracPart}` : withCommas;
+  }
+
+  function syncKpiMinAmount() {
+    const kpiMinEl = $("kpi-min-amount");
+    if (!kpiMinEl) return;
+    const enabledTokens = (state.tokens || []).filter((t) => t.enabled);
+    if (enabledTokens.length === 1) {
+      const eff =
+        enabledTokens[0].effective_min_transfer_amount ||
+        state.overview?.min_transfer_amount ||
+        "0";
+      kpiMinEl.textContent =
+        eff === "0"
+          ? "0（全部）"
+          : `≥ ${formatThresholdDisplay(eff)} ${enabledTokens[0].symbol}`;
+    } else {
+      const g = state.overview?.min_transfer_amount || "0";
+      kpiMinEl.textContent = g === "0" ? "0（全部）" : `≥ ${formatThresholdDisplay(g)}`;
+    }
+  }
+
   function renderTokens(tokens) {
     state.tokens = tokens;
     const enabledTokens = tokens.filter((t) => t.enabled);
     const enabledCount = enabledTokens.length;
     $("kpi-token-count").textContent = `${enabledCount} 个代币`;
     $("nav-badge-tokens").textContent = String(enabledCount);
+
+    // Highlight if any active token has its own separate min-amount override
+    const customMinTokens = enabledTokens.filter((t) => t.uses_custom_min);
+    const overrideBadge = $("min-override-badge");
+    const applyAllBtn = $("btn-save-min-all");
+    if (overrideBadge) {
+      if (customMinTokens.length > 0) {
+        overrideBadge.style.display = "inline-flex";
+        overrideBadge.textContent = `${customMinTokens.length} 个代币已设单独过滤`;
+      } else {
+        overrideBadge.style.display = "none";
+      }
+    }
+    if (applyAllBtn) {
+      applyAllBtn.style.display = customMinTokens.length > 0 ? "inline-flex" : "none";
+    }
+
+    syncKpiMinAmount();
 
     populateTokenSelect($("filter-token"), tokens, state.feedFilters.token);
     populateTokenSelect($("summary-token"), tokens, state.summaryToken);
@@ -1216,6 +1264,11 @@
           const priceHtml = t.price_usd
             ? `<span class="token-ribbon-price mono">$${escapeHtml(t.price_usd)} USD</span>`
             : `<span class="panel-sub">暂无行情</span>`;
+          const effMin = t.effective_min_transfer_amount || t.min_transfer_amount || "0";
+          const minPillHtml =
+            effMin && effMin !== "0"
+              ? `<span class="token-ribbon-min mono" title="低于此数量的小额转账已自动过滤">≥ ${escapeHtml(formatThresholdDisplay(effMin))}</span>`
+              : "";
           return `
             <div class="token-ribbon-item ${isFiltered ? "is-filtered" : ""}" data-ribbon-token="${escapeHtml(lowAddr)}">
               <button class="token-ribbon-sym-btn" type="button" data-action="ribbon-filter-token" data-addr="${escapeHtml(lowAddr)}" title="${isFiltered ? "点击取消按此代币筛选" : `点击在流水表中仅看 ${escapeHtml(t.symbol)}`}">
@@ -1223,6 +1276,7 @@
                 <span class="token-ribbon-sym">${escapeHtml(t.symbol)}</span>
               </button>
               ${priceHtml}
+              ${minPillHtml}
               <span class="ribbon-sep" aria-hidden="true"></span>
               <a class="token-addr-link mono" href="https://bscscan.com/token/${encAddr}" target="_blank" rel="noopener noreferrer" title="点击在 BscScan 查看 ${escapeHtml(t.symbol)} 合约 (${escapeHtml(t.checksum_address)})">
                 <span>${escapeHtml(shortAddr(t.checksum_address))}</span>${EXT_ICON_SVG}
@@ -1237,7 +1291,7 @@
 
     const gridEl = $("token-grid");
     if (!tokens.length) {
-      gridEl.innerHTML = `<div class="empty-state">尚未添加监控代币，请在上方输入 BSC 合约地址添加</div>`;
+      gridEl.innerHTML = `<div class="empty-state">尚未添加监控代币，请在上方输入 BSC 合约地址切换或添加</div>`;
       return;
     }
 
@@ -1249,12 +1303,19 @@
           : `<span class="badge badge-unknown">已停用</span>`;
         const priceStr = t.price_usd ? `$${escapeHtml(t.price_usd)} USD` : "暂无行情";
         const priceMeta = t.price_usd ? formatPriceAge(t.price_age_secs) : "DexScreener 未收录";
+        const effMin = t.effective_min_transfer_amount || t.min_transfer_amount || "0";
         const minStr = t.min_transfer_amount
-          ? `${escapeHtml(t.min_transfer_amount)} ${escapeHtml(t.symbol)}`
-          : "跟随全局";
+          ? `≥ ${escapeHtml(formatThresholdDisplay(t.min_transfer_amount))} ${escapeHtml(t.symbol)}（单独）`
+          : effMin !== "0"
+            ? `≥ ${escapeHtml(formatThresholdDisplay(effMin))}（跟随全局）`
+            : "全部非零";
+        const showSwitchOnly = !t.enabled || enabledCount > 1;
+        const switchBtn = showSwitchOnly
+          ? `<button class="btn btn-sm btn-primary-soft" type="button" data-action="switch-token" data-addr="${escapeHtml(t.checksum_address)}" data-sym="${escapeHtml(t.symbol)}" title="停用其他代币，一键无缝切换为仅监控 ${escapeHtml(t.symbol)}">仅监控此币</button>`
+          : "";
         const toggleBtn = t.enabled
           ? `<button class="btn btn-sm btn-danger" type="button" data-action="remove-token" data-addr="${escapeHtml(t.checksum_address)}" data-sym="${escapeHtml(t.symbol)}">停止监控</button>`
-          : `<button class="btn btn-sm btn-success" type="button" data-action="enable-token" data-addr="${escapeHtml(t.checksum_address)}" data-sym="${escapeHtml(t.symbol)}">重新启用</button>`;
+          : `<button class="btn btn-sm btn-success" type="button" data-action="enable-token" data-addr="${escapeHtml(t.checksum_address)}" data-sym="${escapeHtml(t.symbol)}">追加启用</button>`;
         const backfillBtn = t.enabled
           ? `<button class="btn btn-sm" type="button" data-action="backfill-token" data-addr="${escapeHtml(t.checksum_address)}" data-sym="${escapeHtml(t.symbol)}">回溯区块</button>`
           : "";
@@ -1280,11 +1341,12 @@
               <div>参考价 (USD)<strong>${priceStr}</strong><span style="font-size:10.5px;color:var(--text-muted);">${escapeHtml(priceMeta)}</span></div>
               <div>已捕获笔数<strong>${formatInt(t.event_count)} 笔</strong></div>
               <div>代币精度<strong>${t.decimals} decimals</strong></div>
-              <div>最低阈值<strong>${minStr}</strong></div>
+              <div>过滤门槛<strong>${minStr}</strong></div>
             </div>
             <div class="token-footer">
+              ${switchBtn}
               ${toggleBtn}
-              <button class="btn btn-sm" type="button" data-action="token-min" data-addr="${escapeHtml(t.checksum_address)}" data-sym="${escapeHtml(t.symbol)}" data-cur="${escapeHtml(t.min_transfer_amount || "0")}">设单独阈值</button>
+              <button class="btn btn-sm" type="button" data-action="token-min" data-addr="${escapeHtml(t.checksum_address)}" data-sym="${escapeHtml(t.symbol)}" data-cur="${escapeHtml(t.min_transfer_amount || "0")}">设过滤数量</button>
               ${backfillBtn}
             </div>
           </article>
@@ -2223,16 +2285,35 @@
     if (el) el.classList.toggle("is-dirty", dirty);
   }
 
-  async function saveGlobalMin(amount, triggerBtn = $("btn-save-min")) {
+  async function saveGlobalMin(amount, triggerBtn = $("btn-save-min"), applyAll = false) {
     if (!ensureUnlocked()) return;
     await withButtonBusy(triggerBtn, "保存中...", async () => {
       try {
         const res = await apiFetch("/api/control/min", {
           method: "POST",
-          body: JSON.stringify({ amount: String(amount).trim() }),
+          body: JSON.stringify({
+            amount: String(amount).trim() || "0",
+            apply_all: Boolean(applyAll),
+          }),
         });
         setFieldDirty("min", "input-min-amount", false);
-        toast(`已更新全局最低提醒数量为 ${res.min_transfer_amount}`, "ok");
+        const disp = formatThresholdDisplay(res.min_transfer_amount);
+        const cleared = Number(res.cleared_overrides || 0);
+        if (applyAll) {
+          toast(
+            res.min_transfer_amount === "0"
+              ? `已统一恢复全部代币全金额提醒（清除 ${cleared} 个单独覆盖）`
+              : `已统一将全部代币小额过滤门槛设为 ≥ ${disp}（清除 ${cleared} 个单独覆盖）`,
+            "ok"
+          );
+        } else {
+          toast(
+            res.min_transfer_amount === "0"
+              ? "已更新全局最低提醒数量为 0（全部非零）"
+              : `已更新全局最低提醒数量为 ≥ ${disp}（低于此数量的小额将过滤）`,
+            "ok"
+          );
+        }
         await refreshAll(true);
       } catch (e) {
         handleControlError(e);
@@ -2348,16 +2429,22 @@
   async function saveTokenMin() {
     if (!ensureUnlocked() || !state.tokenMinTarget) return;
     await withButtonBusy($("btn-token-min-save"), "保存中...", async () => {
-      const val = $("input-token-min").value.trim();
+      const val = $("input-token-min").value.trim() || "0";
       try {
-        await apiFetch("/api/control/min", {
+        const res = await apiFetch("/api/control/min", {
           method: "POST",
           body: JSON.stringify({
             amount: val,
             token_address: state.tokenMinTarget.addr,
           }),
         });
-        toast(`已更新 ${state.tokenMinTarget.sym} 单独阈值为 ${val}`, "ok");
+        const norm = res.min_transfer_amount || "0";
+        toast(
+          norm === "0"
+            ? `已恢复 ${state.tokenMinTarget.sym} 跟随全局阈值`
+            : `已设置 ${state.tokenMinTarget.sym} 小额过滤门槛为 ≥ ${formatThresholdDisplay(norm)} ${state.tokenMinTarget.sym}`,
+          "ok"
+        );
         closeModal("token-min-modal");
         await refreshAll(true);
       } catch (e) {
@@ -2366,21 +2453,77 @@
     });
   }
 
-  async function addToken(address, triggerBtn = $("btn-add-token")) {
+  async function addToken(address, triggerBtn = $("btn-add-token"), minAmount = "") {
     if (!ensureUnlocked()) return;
-    const addr = address.trim();
+    const addr = String(address || "").trim();
+    const minStr = String(minAmount || "").trim();
     if (!addr) {
-      toast("请输入 BSC ERC-20 合约地址", "warn");
+      toast("请输入 BSC ERC-20 合约地址或粘贴浏览器链接", "warn");
       return;
     }
     await withButtonBusy(triggerBtn, "链上校验中...", async () => {
       try {
+        const payload = { address: addr };
+        if (minStr) payload.min_transfer_amount = minStr;
         const tok = await apiFetch("/api/control/tokens", {
           method: "POST",
-          body: JSON.stringify({ address: addr }),
+          body: JSON.stringify(payload),
         });
-        $("input-add-token").value = "";
-        toast(`已启用监控：${tok.symbol} (${tok.name})，WS 已自动热更新`, "ok");
+        if (triggerBtn === $("btn-add-token")) {
+          $("input-add-token").value = "";
+          if ($("input-add-token-min")) $("input-add-token-min").value = "";
+        }
+        const eff = tok.effective_min_transfer_amount || "0";
+        const minTip =
+          eff !== "0" ? `，过滤门槛 ≥ ${formatThresholdDisplay(eff)} ${tok.symbol}` : "";
+        toast(`已追加监控：${tok.symbol} (${tok.name})${minTip}，WS 已自动热更新`, "ok");
+        await refreshAll(true);
+      } catch (e) {
+        handleControlError(e);
+      }
+    });
+  }
+
+  async function switchToken(address, minAmount = "", triggerBtn = $("btn-switch-token")) {
+    if (!ensureUnlocked()) return;
+    const addr = String(address || "").trim();
+    const minStr = String(minAmount || "").trim();
+    if (!addr) {
+      toast("请输入要切换的 BSC ERC-20 合约地址或粘贴浏览器链接", "warn");
+      return;
+    }
+    await withButtonBusy(triggerBtn, "无缝切换中...", async () => {
+      try {
+        const payload = { address: addr, auto_resume: true };
+        if (minStr) payload.min_transfer_amount = minStr;
+        const res = await apiFetch("/api/control/tokens/switch", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (triggerBtn === $("btn-switch-token")) {
+          $("input-add-token").value = "";
+          if ($("input-add-token-min")) $("input-add-token-min").value = "";
+        }
+        // Reset token filter if it was pinned to an old disabled token
+        if (state.feedFilters.token && state.feedFilters.token !== res.address) {
+          state.feedFilters.token = "";
+          syncFeedFilterControls();
+        }
+        const eff = res.effective_min_transfer_amount || "0";
+        const parts = [`已无缝切换监控：${res.symbol} (${res.name})`];
+        if (eff !== "0") {
+          parts.push(`过滤 ≥ ${formatThresholdDisplay(eff)} ${res.symbol}`);
+        }
+        if (Array.isArray(res.replaced_tokens) && res.replaced_tokens.length > 0) {
+          parts.push(`已停用 ${res.replaced_tokens.join("、")}`);
+        }
+        if (Number(res.cleared_pending || 0) > 0) {
+          parts.push(`清空旧队列 ${res.cleared_pending} 条`);
+        }
+        if (res.auto_resumed) {
+          parts.push("已自动恢复推送");
+        }
+        toast(parts.join(" · "), "ok");
         await refreshAll(true);
       } catch (e) {
         handleControlError(e);
@@ -2840,6 +2983,12 @@
     $("input-token-min").addEventListener("keydown", (e) => {
       if (e.key === "Enter") saveTokenMin();
     });
+    document.querySelectorAll(".preset-token-min").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("input-token-min").value = btn.dataset.tokenMin || "0";
+        $("input-token-min").focus();
+      });
+    });
 
     $("btn-drawer-close").addEventListener("click", closeDrawer);
     ["auth-modal", "token-min-modal", "address-modal", "backfill-modal", "confirm-modal"].forEach(
@@ -2857,10 +3006,15 @@
     $("btn-toggle-pause").addEventListener("click", togglePause);
     $("btn-send-test").addEventListener("click", sendTestAlert);
     $("btn-save-min").addEventListener("click", () =>
-      saveGlobalMin($("input-min-amount").value, $("btn-save-min"))
+      saveGlobalMin($("input-min-amount").value, $("btn-save-min"), false)
     );
+    if ($("btn-save-min-all")) {
+      $("btn-save-min-all").addEventListener("click", () =>
+        saveGlobalMin($("input-min-amount").value, $("btn-save-min-all"), true)
+      );
+    }
     document.querySelectorAll(".preset-min").forEach((btn) => {
-      btn.addEventListener("click", () => saveGlobalMin(btn.dataset.min, btn));
+      btn.addEventListener("click", () => saveGlobalMin(btn.dataset.min, btn, false));
     });
 
     $("btn-save-whale").addEventListener("click", saveWhaleThresholds);
@@ -2892,12 +3046,42 @@
       btn.addEventListener("click", () => saveReportHours(btn.dataset.hours, btn));
     });
 
+    if ($("btn-switch-token")) {
+      $("btn-switch-token").addEventListener("click", () =>
+        switchToken(
+          $("input-add-token").value,
+          $("input-add-token-min") ? $("input-add-token-min").value : "",
+          $("btn-switch-token")
+        )
+      );
+    }
     $("btn-add-token").addEventListener("click", () =>
-      addToken($("input-add-token").value, $("btn-add-token"))
+      addToken(
+        $("input-add-token").value,
+        $("btn-add-token"),
+        $("input-add-token-min") ? $("input-add-token-min").value : ""
+      )
     );
     $("input-add-token").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") addToken($("input-add-token").value, $("btn-add-token"));
+      if (e.key === "Enter") {
+        switchToken(
+          $("input-add-token").value,
+          $("input-add-token-min") ? $("input-add-token-min").value : "",
+          $("btn-switch-token") || $("btn-add-token")
+        );
+      }
     });
+    if ($("input-add-token-min")) {
+      $("input-add-token-min").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          switchToken(
+            $("input-add-token").value,
+            $("input-add-token-min").value,
+            $("btn-switch-token") || $("btn-add-token")
+          );
+        }
+      });
+    }
 
     // Feed server-side filters + clear search button
     $("filter-search").addEventListener("input", () => {
@@ -3032,6 +3216,8 @@
           state.initializedFeed = false;
           syncFeedFilterControls();
           switchView("feed", true);
+        } else if (action === "switch-token") {
+          await switchToken(addr, "", actBtn);
         } else if (action === "remove-token") {
           await removeToken(addr, actBtn.dataset.sym, actBtn);
         } else if (action === "enable-token") {
@@ -3039,7 +3225,7 @@
         } else if (action === "token-min") {
           if (!ensureUnlocked()) return;
           state.tokenMinTarget = { addr, sym: actBtn.dataset.sym || "Token" };
-          $("token-min-title").textContent = `设置 ${state.tokenMinTarget.sym} 单独最低阈值`;
+          $("token-min-title").textContent = `设置 ${state.tokenMinTarget.sym} 小额过滤数量`;
           $("input-token-min").value = actBtn.dataset.cur || "0";
           $("token-min-modal").classList.add("open");
           setTimeout(() => $("input-token-min").focus(), 40);

@@ -73,6 +73,7 @@ fn test_config(
         bsc_http_rpc_urls: http_urls,
         database_url: db_url,
         initial_token_addresses: vec![TOKEN_ADDR],
+        token_address_from_env: false,
         min_transfer_amount: "0".to_string(),
         ignore_zero_value_transfers: true,
         tz: "Asia/Shanghai".to_string(),
@@ -3157,4 +3158,425 @@ async fn test_one_click_stop_silences_all_channels_and_clears_queue() {
 
     let _ = shutdown_tx.send(true);
     srv.abort();
+}
+
+#[tokio::test]
+async fn test_seamless_token_switch_small_amount_filter_and_env_sync() {
+    let token3_addr = address!("bb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c");
+
+    fn abi_str(s: &str) -> String {
+        let mut hex_out =
+            String::from("0x0000000000000000000000000000000000000000000000000000000000000020");
+        hex_out.push_str(&format!("{:064x}", s.len()));
+        let mut padded = s.as_bytes().to_vec();
+        while !padded.len().is_multiple_of(32) {
+            padded.push(0);
+        }
+        for b in padded {
+            hex_out.push_str(&format!("{b:02x}"));
+        }
+        hex_out
+    }
+
+    let rpc_server = MockServer::start().await;
+    let dex_server = MockServer::start().await;
+    let tg_server = MockServer::start().await;
+
+    let t1_hex = address_key(TOKEN_ADDR);
+    let t2_hex = address_key(TOKEN2_ADDR);
+    let t3_hex = address_key(token3_addr);
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let handle_one = |item: &Value| -> Value {
+                let m = item.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = item.get("id").cloned().unwrap_or(json!(1));
+                match m {
+                    "eth_blockNumber" => json!({"jsonrpc":"2.0","id":id,"result":"0x7d0"}), // 2000
+                    "eth_getCode" => {
+                        let target = item["params"][0]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let code = if target == t1_hex || target == t2_hex || target == t3_hex {
+                            "0x6080604052"
+                        } else {
+                            "0x"
+                        };
+                        json!({"jsonrpc":"2.0","id":id,"result":code})
+                    }
+                    "eth_call" => {
+                        let to = item["params"][0]["to"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let data = item["params"][0]["data"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let (name, sym) = if to == t1_hex {
+                            ("Predict Token", "PREDICT")
+                        } else if to == t2_hex {
+                            ("Tether USD", "USDT")
+                        } else if to == t3_hex {
+                            ("Wrapped BNB", "WBNB")
+                        } else {
+                            return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"execution reverted"}});
+                        };
+                        let res = if data.starts_with("0x06fdde03") {
+                            abi_str(name)
+                        } else if data.starts_with("0x95d89b41") {
+                            abi_str(sym)
+                        } else if data.starts_with("0x313ce567") {
+                            "0x0000000000000000000000000000000000000000000000000000000000000012"
+                                .to_string()
+                        } else {
+                            "0x0000000000000000000000000000000000000000000000000000000000000000"
+                                .to_string()
+                        };
+                        json!({"jsonrpc":"2.0","id":id,"result":res})
+                    }
+                    _ => json!({"jsonrpc":"2.0","id":id,"result":null}),
+                }
+            };
+            if let Some(arr) = body.as_array() {
+                ResponseTemplate::new(200)
+                    .set_body_json(Value::Array(arr.iter().map(handle_one).collect()))
+            } else {
+                ResponseTemplate::new(200).set_body_json(handle_one(&body))
+            }
+        })
+        .mount(&rpc_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"pairs": []})))
+        .mount(&dex_server)
+        .await;
+
+    let tg_replies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let tg_replies_c = Arc::clone(&tg_replies);
+    Mock::given(method("POST"))
+        .and(path("/bottest_token/sendMessage"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            if let Some(t) = body["text"].as_str() {
+                tg_replies_c.lock().unwrap().push(t.to_string());
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": { "message_id": 88 }
+            }))
+        })
+        .mount(&tg_server)
+        .await;
+
+    let cfg = test_config(
+        vec![rpc_server.uri()],
+        vec![],
+        tg_server.uri(),
+        dex_server.uri(),
+        "sqlite::memory:".to_string(),
+    );
+    let db = Database::connect(&cfg.database_url).await.unwrap();
+    let tok1 = test_token(TOKEN_ADDR, "PREDICT", "Predict Token", 18);
+    db.upsert_token(&tok1).await.unwrap();
+    db.set_paused(true).await.unwrap();
+    db.set_last_processed_block(1500).await.unwrap();
+    db.enqueue_notification("old_tok1_a", "-100999", "old1", 0)
+        .await
+        .unwrap();
+    db.enqueue_notification("old_tok1_b", "-100999", "old2", 0)
+        .await
+        .unwrap();
+
+    // Start paused with TOKEN_ADDR
+    let (monitor_state, tokens_rx) = MonitorState::new(vec![tok1], true, "0".to_string());
+    assert!(tokens_rx.borrow().is_empty());
+
+    let http_pool = HttpRpcPool::new(cfg.bsc_http_rpc_urls.clone()).unwrap();
+    let rpc_state = Arc::new(RpcRuntimeState::new(false));
+    rpc_state.set_last_processed_block(1500);
+    let price_service = PriceService::new(cfg.dexscreener_api_base_url.clone(), 60, HashSet::new());
+    let enrichment = EnrichmentService::new(Arc::clone(&http_pool), price_service, 800);
+    let tg =
+        TelegramClient::new(cfg.telegram_api_base_url.clone(), "test_token".to_string()).unwrap();
+    let wake_disp = Arc::new(Notify::new());
+    let reconcile_notify = Arc::new(Notify::new());
+    let processor = EventProcessor::new(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&http_pool),
+        Arc::clone(&enrichment),
+        Arc::clone(&monitor_state),
+        Arc::clone(&rpc_state),
+        Arc::clone(&wake_disp),
+        Arc::clone(&reconcile_notify),
+    );
+    let (_stx, srx) = watch::channel(false);
+    let cmd = CommandHandler::new(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&tg),
+        Arc::clone(&http_pool),
+        Arc::clone(&enrichment),
+        Arc::clone(&processor),
+        Arc::clone(&monitor_state),
+        Arc::clone(&rpc_state),
+        Arc::clone(&wake_disp),
+        Instant::now(),
+        srx,
+    );
+
+    let mk_admin = |text: &str| TgMessage {
+        message_id: 1,
+        from: Some(TgUser {
+            id: 42,
+            username: Some("admin".to_string()),
+        }),
+        chat: TgChat { id: 999 },
+        text: Some(text.to_string()),
+    };
+
+    // 1. `/switch` with a BscScan URL + Chinese shorthand `5万` (50,000) while stopped:
+    //    atomically switches to USDT, clears old pending queue, advances cursor to 2000, auto-resumes!
+    let bscscan_url = format!(
+        "https://bscscan.com/token/{}",
+        address_checksum(TOKEN2_ADDR)
+    );
+    cmd.handle_message(mk_admin(&format!("/switch {bscscan_url} 5万")))
+        .await;
+
+    assert!(
+        !monitor_state.is_paused(),
+        "/switch must auto-resume stopped monitor"
+    );
+    assert!(!db.is_paused().await.unwrap());
+    assert_eq!(tokens_rx.borrow().as_slice(), &[TOKEN2_ADDR]);
+    assert_eq!(db.get_queue_counts().await.unwrap().pending, 0);
+    assert_eq!(db.get_last_processed_block().await.unwrap(), Some(2000));
+    let active_usdt = monitor_state.get_token(&TOKEN2_ADDR).unwrap();
+    assert_eq!(active_usdt.min_transfer_amount.as_deref(), Some("50000"));
+    assert!(monitor_state.get_token(&TOKEN_ADDR).is_none());
+
+    // 2. Small-transfer filtering: 49,999.99 USDT is filtered out; 50,000 USDT passes & queues!
+    let now_s = Utc::now().timestamp();
+    processor
+        .process_log(ParsedTransferLog {
+            token_address: TOKEN2_ADDR,
+            from: USER_FROM,
+            to: USER_TO,
+            amount: parse_decimal_to_u256("49999.99", 18).unwrap(),
+            tx_hash: B256::repeat_byte(0x11),
+            log_index: 0,
+            block_number: 2001,
+            block_hash: B256::repeat_byte(0x12),
+            block_timestamp: Some(now_s as u64),
+            removed: false,
+            detected_at_ms: now_s * 1000,
+            source: EventSource::Ws,
+        })
+        .await;
+    assert_eq!(
+        db.get_queue_counts().await.unwrap().pending,
+        0,
+        "transfer below 50,000 USDT must be filtered out"
+    );
+
+    processor
+        .process_log(ParsedTransferLog {
+            token_address: TOKEN2_ADDR,
+            from: USER_FROM,
+            to: USER_TO,
+            amount: parse_decimal_to_u256("50000", 18).unwrap(),
+            tx_hash: B256::repeat_byte(0x13),
+            log_index: 0,
+            block_number: 2002,
+            block_hash: B256::repeat_byte(0x14),
+            block_timestamp: Some(now_s as u64),
+            removed: false,
+            detected_at_ms: now_s * 1000,
+            source: EventSource::Ws,
+        })
+        .await;
+    assert_eq!(
+        db.get_queue_counts().await.unwrap().pending,
+        1,
+        "transfer at 50,000 USDT must pass filter and enqueue"
+    );
+    db.clear_pending_notifications().await.unwrap();
+
+    // 3. Single-token `/min 1.5k` -> sets global = 1500 AND syncs/clears single token's old 50000 override
+    cmd.handle_message(mk_admin("/min 1.5k")).await;
+    assert_eq!(monitor_state.min_transfer_amount(), "1500");
+    assert_eq!(
+        monitor_state
+            .get_token(&TOKEN2_ADDR)
+            .unwrap()
+            .min_transfer_amount,
+        None
+    );
+    processor
+        .process_log(ParsedTransferLog {
+            token_address: TOKEN2_ADDR,
+            from: USER_FROM,
+            to: USER_TO,
+            amount: parse_decimal_to_u256("2000", 18).unwrap(),
+            tx_hash: B256::repeat_byte(0x15),
+            log_index: 0,
+            block_number: 2003,
+            block_hash: B256::repeat_byte(0x16),
+            block_timestamp: Some(now_s as u64),
+            removed: false,
+            detected_at_ms: now_s * 1000,
+            source: EventSource::Ws,
+        })
+        .await;
+    assert_eq!(
+        db.get_queue_counts().await.unwrap().pending,
+        1,
+        "2,000 USDT must pass immediately after single-token /min 1.5k"
+    );
+    db.clear_pending_notifications().await.unwrap();
+
+    // 4. `/add <TOKEN_ADDR> 2k`, `/min USDT 8k`, and `/min all 500`
+    cmd.handle_message(mk_admin(&format!(
+        "/add {} 2k",
+        address_checksum(TOKEN_ADDR)
+    )))
+    .await;
+    assert_eq!(
+        monitor_state
+            .get_token(&TOKEN_ADDR)
+            .unwrap()
+            .min_transfer_amount
+            .as_deref(),
+        Some("2000")
+    );
+    cmd.handle_message(mk_admin("/min USDT 8k")).await;
+    assert_eq!(
+        monitor_state
+            .get_token(&TOKEN2_ADDR)
+            .unwrap()
+            .min_transfer_amount
+            .as_deref(),
+        Some("8000")
+    );
+    cmd.handle_message(mk_admin("/min all 500")).await;
+    assert_eq!(monitor_state.min_transfer_amount(), "500");
+    assert_eq!(
+        monitor_state
+            .get_token(&TOKEN_ADDR)
+            .unwrap()
+            .min_transfer_amount,
+        None
+    );
+    assert_eq!(
+        monitor_state
+            .get_token(&TOKEN2_ADDR)
+            .unwrap()
+            .min_transfer_amount,
+        None
+    );
+
+    // 5. Web Console `POST /api/control/tokens/switch` with DexScreener URL + "10万"
+    let app = build_health_router(HealthState {
+        cfg: Arc::clone(&cfg),
+        db: db.clone(),
+        http_pool: Arc::clone(&http_pool),
+        enrichment: Arc::clone(&enrichment),
+        processor: Arc::clone(&processor),
+        rpc_state: Arc::clone(&rpc_state),
+        monitor_state: Arc::clone(&monitor_state),
+        tg: Arc::clone(&tg),
+        wake_dispatcher: Arc::clone(&wake_disp),
+        started_at: Instant::now(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let sw_resp = client
+        .post(format!("http://{addr}/api/control/tokens/switch"))
+        .header("X-Admin-Token", "secret_web_pass")
+        .json(&json!({
+            "address": format!("https://dexscreener.com/bsc/{}", address_checksum(TOKEN_ADDR)),
+            "min_transfer_amount": "10万"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sw_resp.status(), reqwest::StatusCode::OK);
+    let sw_body: Value = sw_resp.json().await.unwrap();
+    assert_eq!(sw_body["ok"], json!(true));
+    assert_eq!(sw_body["symbol"], json!("PREDICT"));
+    assert_eq!(sw_body["effective_min_transfer_amount"], json!("100000"));
+    assert_eq!(tokens_rx.borrow().as_slice(), &[TOKEN_ADDR]);
+
+    let toks_resp: Value = client
+        .get(format!("http://{addr}/api/tokens"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let active_view = toks_resp
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["enabled"] == json!(true))
+        .unwrap();
+    assert_eq!(active_view["symbol"], json!("PREDICT"));
+    assert_eq!(
+        active_view["effective_min_transfer_amount"],
+        json!("100000")
+    );
+    assert_eq!(active_view["uses_custom_min"], json!(true));
+    srv.abort();
+
+    // 6. Smart startup env sync (`sync_startup_tokens`):
+    let sync_db = Database::connect("sqlite::memory:").await.unwrap();
+    let mut env_cfg = (*cfg).clone();
+    env_cfg.initial_token_addresses = vec![TOKEN_ADDR];
+    env_cfg.token_address_from_env = true;
+
+    // 6a. Fresh DB seeds TOKEN_ADDR
+    bsc_token_monitor::monitor::sync_startup_tokens(&sync_db, &http_pool, &env_cfg)
+        .await
+        .unwrap();
+    let enabled = sync_db.list_enabled_tokens().await.unwrap();
+    assert_eq!(enabled.len(), 1);
+    assert_eq!(enabled[0].address, address_key(TOKEN_ADDR));
+
+    // 6b. User switches live to TOKEN2_ADDR, then restarts with UNCHANGED env TOKEN_ADDRESS=TOKEN_ADDR
+    let tok2 = test_token(TOKEN2_ADDR, "USDT", "Tether USD", 18);
+    sync_db.switch_to_single_token(&tok2, None).await.unwrap();
+    bsc_token_monitor::monitor::sync_startup_tokens(&sync_db, &http_pool, &env_cfg)
+        .await
+        .unwrap();
+    let enabled_after_restart = sync_db.list_enabled_tokens().await.unwrap();
+    assert_eq!(enabled_after_restart.len(), 1);
+    assert_eq!(
+        enabled_after_restart[0].address,
+        address_key(TOKEN2_ADDR),
+        "restart with unchanged TOKEN_ADDRESS env must preserve live switched token"
+    );
+
+    // 6c. User explicitly changes Railway env TOKEN_ADDRESS=token3_addr and redeploys -> seamlessly switches!
+    env_cfg.initial_token_addresses = vec![token3_addr];
+    bsc_token_monitor::monitor::sync_startup_tokens(&sync_db, &http_pool, &env_cfg)
+        .await
+        .unwrap();
+    let enabled_after_env_change = sync_db.list_enabled_tokens().await.unwrap();
+    assert_eq!(enabled_after_env_change.len(), 1);
+    assert_eq!(
+        enabled_after_env_change[0].address,
+        address_key(token3_addr),
+        "explicit TOKEN_ADDRESS env change must seamlessly switch active token"
+    );
 }

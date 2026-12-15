@@ -546,6 +546,8 @@ impl TelegramClient {
         let url = self.endpoint("setMyCommands");
         let command_list = json!([
             { "command": "menu", "description": "打开快捷操作菜单面板" },
+            { "command": "switch", "description": "🔄 一键无缝切换监控代币 (/switch 合约地址 [最低数量])" },
+            { "command": "min", "description": "💰 设置过滤小额的最低代币数量 (/min 1000 或 5万)" },
             { "command": "stop", "description": "🛑 一键停止全部监控与推送（清空待发队列）" },
             { "command": "resume", "description": "▶️ 一键恢复监控与推送" },
             { "command": "check", "description": "实时检测全链路健康状态（不发测试消息）" },
@@ -554,10 +556,11 @@ impl TelegramClient {
             { "command": "stats", "description": "查看监控统计" },
             { "command": "summary", "description": "查看近1h/24h买卖资金汇总与Top5地址" },
             { "command": "recent", "description": "查看最近10笔转账" },
-            { "command": "token", "description": "查看当前监控代币信息" },
-            { "command": "list", "description": "查看所有监控代币" },
+            { "command": "token", "description": "查看当前监控代币信息与阈值" },
+            { "command": "list", "description": "查看所有监控代币（含历史）" },
+            { "command": "add", "description": "➕ 追加监控代币 (/add 合约地址 [最低数量])" },
+            { "command": "remove", "description": "🗑 停用监控代币 (/remove Symbol或合约地址)" },
             { "command": "pause", "description": "停止监控与推送（同 /stop）" },
-            { "command": "min", "description": "设置最低提醒数量 (/min 1000 或 /min 0)" },
             { "command": "whale", "description": "设置大额提醒阈值 (/whale 5000)" },
             { "command": "types", "description": "设置通知交易类型 (/types buy,sell 或 all)" },
             { "command": "labels", "description": "查看地址簿（标签/重点盯盘/屏蔽）" },
@@ -566,8 +569,6 @@ impl TelegramClient {
             { "command": "ignore", "description": "屏蔽地址提醒 (/ignore 0x地址 [备注])" },
             { "command": "backfill", "description": "手动回溯历史区块 (/backfill 500)" },
             { "command": "report", "description": "设置定时简报时间 (/report 09,21 或 off)" },
-            { "command": "add", "description": "添加监控代币 (/add 合约地址)" },
-            { "command": "remove", "description": "删除监控代币 (/remove 合约地址)" },
             { "command": "chatid", "description": "查看当前会话 Chat ID（排查推送目标）" },
             { "command": "start", "description": "启动机器人并查看摘要" },
             { "command": "help", "description": "查看帮助信息" }
